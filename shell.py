@@ -1,0 +1,9520 @@
+from __future__ import annotations
+
+import base64
+import configparser
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import quote_plus, urlparse
+
+from PyQt6.QtCore import (
+    QBuffer,
+    QByteArray,
+    QEvent,
+    QIODevice,
+    QObject,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    pyqtSignal,
+)
+from PyQt6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QFont,
+    QFontMetrics,
+    QGuiApplication,
+    QHoverEvent,
+    QIcon,
+    QImageReader,
+    QKeyEvent,
+    QKeySequence,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QPixmap,
+    QRegion,
+    QShortcut,
+)
+from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+from PyQt6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QPushButton,
+    QScrollArea,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+try:
+    from PyQt6.QtWebEngineCore import (
+        QWebEngineDownloadRequest,
+        QWebEngineNewWindowRequest,
+        QWebEnginePage,
+        QWebEngineProfile,
+        QWebEngineScript,
+        QWebEngineSettings,
+        QWebEngineUrlRequestInfo,
+        QWebEngineUrlRequestInterceptor,
+    )
+    from PyQt6.QtWebEngineWidgets import QWebEngineView
+except ImportError as exc:
+    raise SystemExit(
+        "PyQt6-WebEngine is required to run Ember Browser's webview.\n"
+        "Install it with: pip install PyQt6-WebEngine"
+    ) from exc
+
+
+HOME_URL = "https://google.com"
+_BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+APP_ICON_PATH = (
+    _BUNDLE_DIR / "icon.png"
+    if (_BUNDLE_DIR / "icon.png").is_file()
+    else Path(__file__).resolve().parent / "icon.png"
+)
+DESKTOP_ENTRY_NAME = "ember-browser.desktop"
+DESKTOP_ENTRY_PATH = Path.home() / ".local" / "share" / "applications" / DESKTOP_ENTRY_NAME
+MIMEAPPS_PATH = Path.home() / ".config" / "mimeapps.list"
+_LEGACY_DATA_DIR = Path.home() / ".local" / "share" / "dawn-browser"
+DATA_DIR = Path.home() / ".local" / "share" / "ember-browser"
+if not DATA_DIR.exists() and _LEGACY_DATA_DIR.exists():
+    try:
+        _LEGACY_DATA_DIR.rename(DATA_DIR)
+    except OSError:
+        pass
+PROFILE_DIR = DATA_DIR / "profile"
+CACHE_DIR = DATA_DIR / "cache"
+FAVOURITES_PATH = DATA_DIR / "favourites.json"
+DOWNLOADS_PATH = DATA_DIR / "downloads.json"
+HISTORY_PATH = DATA_DIR / "history.json"
+PASSWORDS_PATH = DATA_DIR / "passwords.json"
+PRIVACY_PATH = DATA_DIR / "privacy.json"
+THEME_PATH = DATA_DIR / "theme.json"
+SHORTCUTS_PATH = DATA_DIR / "shortcuts.json"
+SEARCH_ENGINE_PATH = DATA_DIR / "search_engine.json"
+HISTORY_RETENTION_SECONDS = 7 * 24 * 60 * 60
+DOWNLOADS_DIR = Path.home() / "Downloads"
+AUTH_MSG_PREFIX = "__EMBER_AUTH__:"
+AUTO_AUTH_MSG_PREFIX = "__EMBER_AUTO_AUTH__:"
+
+
+AUTH_DETECTOR_JS = r"""
+(function() {
+  if (window.__emberAuthInstalled) return;
+  window.__emberAuthInstalled = true;
+
+  const USER_HINT_RE = /user|email|mail|login|phone|tel|mobile|account|handle|identifier|id/i;
+  const STORAGE_KEY = "__ember_last_auth_user";
+  let passwordEdited = false;
+  let lastPasswordInput = null;
+  let lastEmitSig = "";
+  let lastEmitAt = 0;
+
+  function isVisible(el) {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+      return false;
+    }
+    return el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0;
+  }
+
+  function isUserCandidate(el) {
+    if (!el || el.tagName !== "INPUT") return false;
+    const t = (el.type || "text").toLowerCase();
+    if (!["text", "email", "tel", ""].includes(t)) return false;
+    if (el.disabled || el.readOnly) return false;
+    return isVisible(el);
+  }
+
+  function userScore(el) {
+    const t = (el.type || "").toLowerCase();
+    const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+    const meta = [el.name, el.id, el.placeholder, el.getAttribute("aria-label")].join(" ");
+    let score = 0;
+    if (ac.includes("username") || ac.includes("email") || ac.includes("tel")) score += 5;
+    if (t === "email" || t === "tel") score += 4;
+    if (USER_HINT_RE.test(meta)) score += 3;
+    return score;
+  }
+
+  function rememberUsername(el) {
+    if (!isUserCandidate(el)) return;
+    const val = (el.value || "").trim();
+    if (!val || val.length > 256) return;
+    if (userScore(el) > 0) {
+      try { sessionStorage.setItem(STORAGE_KEY, val); } catch (e) {}
+    }
+  }
+
+  function findPasswordInput(root) {
+    const scope = root && root.querySelectorAll ? root : document;
+    const inputs = Array.from(scope.querySelectorAll('input[type="password"]'));
+    for (let i = inputs.length - 1; i >= 0; i--) {
+      if (inputs[i].value && isVisible(inputs[i])) return inputs[i];
+    }
+    if (lastPasswordInput && lastPasswordInput.value) return lastPasswordInput;
+    for (let i = inputs.length - 1; i >= 0; i--) {
+      if (inputs[i].value) return inputs[i];
+    }
+    return null;
+  }
+
+  function findUsername(root, pwInput) {
+    const scopes = [];
+    if (root && root.querySelectorAll) scopes.push(root);
+    if (pwInput && pwInput.form && !scopes.includes(pwInput.form)) scopes.push(pwInput.form);
+    if (!scopes.includes(document)) scopes.push(document);
+
+    for (const scope of scopes) {
+      const inputs = Array.from(scope.querySelectorAll("input")).filter(
+        (el) => isUserCandidate(el) && (el.value || "").trim().length > 0
+      );
+      if (inputs.length === 0) continue;
+
+      let best = null;
+      let bestScore = 0;
+      for (const el of inputs) {
+        const sc = userScore(el);
+        if (sc > bestScore) {
+          bestScore = sc;
+          best = el;
+        }
+      }
+      if (best) return best.value.trim();
+
+      if (pwInput) {
+        const allInputs = Array.from(scope.querySelectorAll("input"));
+        const pwIdx = allInputs.indexOf(pwInput);
+        for (let i = pwIdx - 1; i >= 0; i--) {
+          if (isUserCandidate(allInputs[i]) && (allInputs[i].value || "").trim().length > 0) {
+            return allInputs[i].value.trim();
+          }
+        }
+      }
+      return inputs[0].value.trim();
+    }
+
+    try {
+      return (sessionStorage.getItem(STORAGE_KEY) || "").trim();
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function emitAuth(root) {
+    const pwInput = findPasswordInput(root);
+    if (!pwInput || !pwInput.value) return;
+    const password = pwInput.value;
+    const username = findUsername(root, pwInput);
+    const sig = location.origin + "\n" + username + "\n" + password;
+    const now = Date.now();
+    if (sig === lastEmitSig && (now - lastEmitAt) < 2500) return;
+
+    lastEmitSig = sig;
+    lastEmitAt = now;
+    passwordEdited = false;
+    try { sessionStorage.removeItem(STORAGE_KEY); } catch (e) {}
+    console.debug("__EMBER_AUTH__:" + JSON.stringify({
+      url: location.href,
+      username: username,
+      password: password
+    }));
+  }
+
+  document.addEventListener("input", function(e) {
+    const el = e.target;
+    if (!el || el.tagName !== "INPUT") return;
+    if ((el.type || "").toLowerCase() === "password") {
+      lastPasswordInput = el;
+      passwordEdited = el.value.length > 0;
+    } else {
+      rememberUsername(el);
+    }
+  }, true);
+
+  document.addEventListener("change", function(e) {
+    rememberUsername(e.target);
+  }, true);
+
+  document.addEventListener("submit", function(e) {
+    emitAuth(e.target);
+  }, true);
+
+  document.addEventListener("keydown", function(e) {
+    if (e.key !== "Enter") return;
+    const el = e.target;
+    if (!el || el.tagName !== "INPUT") return;
+    if ((el.type || "").toLowerCase() === "password" || passwordEdited) {
+      emitAuth(el.form || document);
+    }
+  }, true);
+
+  document.addEventListener("click", function(e) {
+    if (!passwordEdited) return;
+    const target = e.target && e.target.closest
+      ? e.target.closest('button, input[type="submit"], input[type="button"], [role="button"]')
+      : null;
+    if (!target) return;
+    const type = (target.getAttribute("type") || "").toLowerCase();
+    const label = ((target.innerText || target.value || target.getAttribute("aria-label") || "")).toLowerCase();
+    if (type === "reset" || /show|hide|reveal|cancel|back|close/.test(label)) return;
+    emitAuth(target.form || document);
+  }, true);
+
+  window.addEventListener("pagehide", function() {
+    if (passwordEdited) emitAuth(document);
+  });
+})();
+"""
+
+
+def _install_auth_detector(profile: QWebEngineProfile | None) -> None:
+    if profile is None:
+        return
+    scripts = profile.scripts()
+    if scripts is None or scripts.find("ember_auth_detector"):
+        return
+    script = QWebEngineScript()
+    script.setName("ember_auth_detector")
+    script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
+    script.setWorldId(QWebEngineScript.ScriptWorldId.ApplicationWorld)
+    script.setRunsOnSubFrames(True)
+    script.setSourceCode(AUTH_DETECTOR_JS)
+    scripts.insert(script)
+
+
+TRACKER_DOMAIN_CATEGORIES: dict[str, str] = {
+    # Advertising
+    "doubleclick.net": "Advertising",
+    "googlesyndication.com": "Advertising",
+    "googleadservices.com": "Advertising",
+    "adservice.google.com": "Advertising",
+    "ads.google.com": "Advertising",
+    "amazon-adsystem.com": "Advertising",
+    "adnxs.com": "Advertising",
+    "criteo.com": "Advertising",
+    "criteo.net": "Advertising",
+    "taboola.com": "Advertising",
+    "outbrain.com": "Advertising",
+    "rubiconproject.com": "Advertising",
+    "pubmatic.com": "Advertising",
+    "openx.net": "Advertising",
+    "casalemedia.com": "Advertising",
+    "adsrvr.org": "Advertising",
+    "advertising.com": "Advertising",
+    "adroll.com": "Advertising",
+    "rlcdn.com": "Advertising",
+    "tapad.com": "Advertising",
+    "bidswitch.net": "Advertising",
+    "sharethrough.com": "Advertising",
+    "smartadserver.com": "Advertising",
+    "indexww.com": "Advertising",
+    "3lift.com": "Advertising",
+    "lijit.com": "Advertising",
+    "sovrn.com": "Advertising",
+    "media.net": "Advertising",
+    "revcontent.com": "Advertising",
+    "mgid.com": "Advertising",
+    "teads.tv": "Advertising",
+    "spotxchange.com": "Advertising",
+    "yieldmo.com": "Advertising",
+    "zemanta.com": "Advertising",
+    "moatads.com": "Advertising",
+    "doubleverify.com": "Advertising",
+    "adsafeprotected.com": "Advertising",
+    "serving-sys.com": "Advertising",
+    "flashtalking.com": "Advertising",
+    "adform.net": "Advertising",
+    "exoclick.com": "Advertising",
+    "propellerads.com": "Advertising",
+    "popads.net": "Advertising",
+    "quantserve.com": "Advertising",
+    "eyeota.net": "Advertising",
+    "bluekai.com": "Advertising",
+    "krxd.net": "Advertising",
+    "exelator.com": "Advertising",
+    "agkn.com": "Advertising",
+    "turn.com": "Advertising",
+    "mathtag.com": "Advertising",
+    "simpli.fi": "Advertising",
+    "everesttech.net": "Advertising",
+    # Analytics
+    "google-analytics.com": "Analytics",
+    "googletagmanager.com": "Analytics",
+    "analytics.google.com": "Analytics",
+    "stats.g.doubleclick.net": "Analytics",
+    "scorecardresearch.com": "Analytics",
+    "hotjar.com": "Analytics",
+    "hotjar.io": "Analytics",
+    "mixpanel.com": "Analytics",
+    "segment.io": "Analytics",
+    "segment.com": "Analytics",
+    "amplitude.com": "Analytics",
+    "clarity.ms": "Analytics",
+    "fullstory.com": "Analytics",
+    "heapanalytics.com": "Analytics",
+    "chartbeat.com": "Analytics",
+    "chartbeat.net": "Analytics",
+    "omtrdc.net": "Analytics",
+    "demdex.net": "Analytics",
+    "2o7.net": "Analytics",
+    "parsely.com": "Analytics",
+    "kissmetrics.com": "Analytics",
+    "crazyegg.com": "Analytics",
+    "mouseflow.com": "Analytics",
+    "luckyorange.com": "Analytics",
+    "inspectlet.com": "Analytics",
+    "optimizely.com": "Analytics",
+    "vwo.com": "Analytics",
+    "pendo.io": "Analytics",
+    "logrocket.com": "Analytics",
+    "lr-ingest.io": "Analytics",
+    "plausible.io": "Analytics",
+    "matomo.cloud": "Analytics",
+    "mc.yandex.ru": "Analytics",
+    "newrelic.com": "Analytics",
+    "nr-data.net": "Analytics",
+    "datadoghq.com": "Analytics",
+    "bugsnag.com": "Analytics",
+    "rollbar.com": "Analytics",
+    "branch.io": "Analytics",
+    "appsflyer.com": "Analytics",
+    "adjust.com": "Analytics",
+    "kochava.com": "Analytics",
+    "singular.net": "Analytics",
+    "statcounter.com": "Analytics",
+    "histats.com": "Analytics",
+    "clicky.com": "Analytics",
+    "getclicky.com": "Analytics",
+    # Social trackers
+    "connect.facebook.net": "Social",
+    "pixel.facebook.com": "Social",
+    "bat.bing.com": "Social",
+    "ads-twitter.com": "Social",
+    "analytics.twitter.com": "Social",
+    "static.ads-twitter.com": "Social",
+    "analytics.tiktok.com": "Social",
+    "business-api.tiktok.com": "Social",
+    "px.ads.linkedin.com": "Social",
+    "snap.licdn.com": "Social",
+    "tr.snapchat.com": "Social",
+    "sc-static.net": "Social",
+    "ct.pinterest.com": "Social",
+    "log.pinterest.com": "Social",
+    "trk.pinterest.com": "Social",
+    "alb.reddit.com": "Social",
+    "events.reddit.com": "Social",
+    "pixel.redditmedia.com": "Social",
+    "ads.yahoo.com": "Social",
+    "analytics.yahoo.com": "Social",
+    "sp.analytics.yahoo.com": "Social",
+    # Fingerprinting
+    "fpjs.io": "Fingerprinting",
+    "fingerprintjs.com": "Fingerprinting",
+    "fpcdn.io": "Fingerprinting",
+    "iovation.com": "Fingerprinting",
+    "threatmetrix.com": "Fingerprinting",
+    "online-metrix.net": "Fingerprinting",
+    # Telemetry
+    "telemetry.mozilla.org": "Telemetry",
+    "vortex.data.microsoft.com": "Telemetry",
+    "browser.events.data.msn.com": "Telemetry",
+    "events.data.microsoft.com": "Telemetry",
+    "app-measurement.com": "Telemetry",
+    "firebaselogging-pa.googleapis.com": "Telemetry",
+    "collector.github.com": "Telemetry",
+}
+
+_TRACKER_SUBDOMAIN_PREFIXES: dict[str, str] = {
+    "analytics": "Analytics",
+    "telemetry": "Telemetry",
+    "metrics": "Telemetry",
+    "pixel": "Advertising",
+    "track": "Analytics",
+    "tracker": "Analytics",
+    "tracking": "Analytics",
+    "ads": "Advertising",
+    "adserver": "Advertising",
+    "adservice": "Advertising",
+    "beacon": "Telemetry",
+    "clickstream": "Analytics",
+}
+
+_TRACKER_PATH_RE = re.compile(
+    r"/(?:gtag/js|gtm\.js|fbevents\.js|analytics\.js|ga\.js|matomo\.js|piwik\.js|"
+    r"metrika/tag\.js|pixel\.gif|beacon\.js|pagead/|(?:g/)?collect\?)",
+    re.IGNORECASE,
+)
+
+
+def _match_tracker_domain(host: str) -> str | None:
+    if not host:
+        return None
+    parts = host.split(".")
+    for i in range(len(parts) - 1):
+        candidate = ".".join(parts[i:])
+        category = TRACKER_DOMAIN_CATEGORIES.get(candidate)
+        if category is not None:
+            return category
+    return None
+
+
+class TrackerBlocker(QWebEngineUrlRequestInterceptor):
+    tracker_blocked = pyqtSignal(str, str, str)  # first_party_host, blocked_host, category
+    settings_changed = pyqtSignal()
+
+    def __init__(self, path: Path = PRIVACY_PATH, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._path = path
+        self._lock = threading.Lock()
+        self._enabled = True
+        self._allowlist: set[str] = set()
+        self._total_blocked = 0
+        self._load()
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(2000)
+        self._save_timer.timeout.connect(self._save)
+        self.tracker_blocked.connect(self._schedule_save)
+
+    def is_enabled(self) -> bool:
+        with self._lock:
+            return self._enabled
+
+    def set_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            if self._enabled == enabled:
+                return
+            self._enabled = enabled
+        self._save()
+        self.settings_changed.emit()
+
+    def is_site_allowed(self, host: str) -> bool:
+        clean = host.strip().lower().removeprefix("www.")
+        if not clean:
+            return False
+        with self._lock:
+            return clean in self._allowlist
+
+    def set_site_allowed(self, host: str, allowed: bool) -> None:
+        clean = host.strip().lower().removeprefix("www.")
+        if not clean:
+            return
+        with self._lock:
+            if allowed:
+                if clean in self._allowlist:
+                    return
+                self._allowlist.add(clean)
+            else:
+                if clean not in self._allowlist:
+                    return
+                self._allowlist.discard(clean)
+        self._save()
+        self.settings_changed.emit()
+
+    def total_blocked(self) -> int:
+        with self._lock:
+            return self._total_blocked
+
+    def _schedule_save(self, _fp: str, _blocked: str, _cat: str) -> None:
+        if not self._save_timer.isActive():
+            self._save_timer.start()
+
+    def flush(self) -> None:
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            self._save()
+
+    def _classify_request(
+        self,
+        req_host: str,
+        req_path_query: str,
+        fp_host: str,
+        res_type: QWebEngineUrlRequestInfo.ResourceType,
+    ) -> str | None:
+        # 1. Known tracker domain suffix match (blocks both 3rd-party & known tracker subdomains)
+        category = _match_tracker_domain(req_host)
+        if category is not None:
+            return category
+
+        # 2. Check whether this is a third-party request
+        req_root = _base_domain(req_host)
+        fp_root = _base_domain(fp_host) if fp_host else ""
+        is_third_party = bool(fp_root and req_root and req_root != fp_root)
+
+        # 3. Tracker subdomain heuristic (e.g., telemetry.example.com, pixel.site.com)
+        first_label = req_host.split(".", 1)[0]
+        sub_cat = _TRACKER_SUBDOMAIN_PREFIXES.get(first_label)
+        if sub_cat is not None and (is_third_party or res_type in (
+            QWebEngineUrlRequestInfo.ResourceType.ResourceTypePing,
+            QWebEngineUrlRequestInfo.ResourceType.ResourceTypeScript,
+            QWebEngineUrlRequestInfo.ResourceType.ResourceTypeXhr,
+            QWebEngineUrlRequestInfo.ResourceType.ResourceTypeImage,
+        )):
+            return sub_cat
+
+        # 4. Third-party telemetry beacons / known tracking script paths
+        if is_third_party:
+            if res_type == QWebEngineUrlRequestInfo.ResourceType.ResourceTypePing:
+                return "Telemetry"
+            if _TRACKER_PATH_RE.search(req_path_query):
+                return "Analytics"
+
+        return None
+
+    def interceptRequest(self, info: QWebEngineUrlRequestInfo) -> None:
+        with self._lock:
+            enabled = self._enabled
+            allowlist = frozenset(self._allowlist)
+
+        if not enabled:
+            return
+
+        req_url = info.requestUrl()
+        scheme = req_url.scheme().lower()
+        if scheme not in ("http", "https"):
+            return
+
+        # Always advertise Global Privacy Control and Do Not Track when protection is on
+        info.setHttpHeader(b"Sec-GPC", b"1")
+        info.setHttpHeader(b"DNT", b"1")
+
+        res_type = info.resourceType()
+        if res_type == QWebEngineUrlRequestInfo.ResourceType.ResourceTypeMainFrame:
+            return
+
+        fp_url = info.firstPartyUrl()
+        fp_host = fp_url.host().lower()
+        if fp_host and fp_host.removeprefix("www.") in allowlist:
+            return
+
+        req_host = req_url.host().lower()
+        if not req_host:
+            return
+
+        path = req_url.path()
+        query = req_url.query()
+        path_query = f"{path}?{query}" if query else path
+
+        category = self._classify_request(req_host, path_query, fp_host, res_type)
+        if category is not None:
+            info.block(True)
+            with self._lock:
+                self._total_blocked += 1
+            self.tracker_blocked.emit(fp_host or req_host, req_host, category)
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        with self._lock:
+            self._enabled = bool(raw.get("enabled", True))
+            allow = raw.get("allowlist", [])
+            if isinstance(allow, list):
+                self._allowlist = {str(h).strip().lower().removeprefix("www.") for h in allow if str(h).strip()}
+            self._total_blocked = max(0, int(raw.get("total_blocked", 0)))
+
+    def _save(self) -> None:
+        with self._lock:
+            payload = {
+                "enabled": self._enabled,
+                "allowlist": sorted(self._allowlist),
+                "total_blocked": self._total_blocked,
+            }
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+
+_SHARED_PROFILE: QWebEngineProfile | None = None
+_SHARED_TRACKER_BLOCKER: TrackerBlocker | None = None
+
+
+def _get_tracker_blocker() -> TrackerBlocker:
+    global _SHARED_TRACKER_BLOCKER
+    if _SHARED_TRACKER_BLOCKER is None:
+        _SHARED_TRACKER_BLOCKER = TrackerBlocker(parent=QApplication.instance())
+    return _SHARED_TRACKER_BLOCKER
+
+
+_DEFAULT_CHROMIUM_FLAGS = (
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-domain-reliability",
+    "--disable-sync",
+    "--disable-speech-api",
+    "--renderer-process-limit=4",
+    "--enable-gpu-rasterization",
+    "--enable-zero-copy",
+    "--enable-features=VaapiVideoDecodeLinuxGL,VaapiVideoDecoder",
+    "--js-flags=--optimize-for-size",
+)
+
+
+def _configure_chromium_flags() -> None:
+    existing_raw = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").strip()
+    existing_tokens = existing_raw.split() if existing_raw else []
+    existing_keys = {tok.split("=", 1)[0] for tok in existing_tokens}
+    merged = list(existing_tokens)
+    for flag in _DEFAULT_CHROMIUM_FLAGS:
+        if flag.split("=", 1)[0] not in existing_keys:
+            merged.append(flag)
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(merged)
+
+
+def _configure_profile_settings(profile: QWebEngineProfile) -> None:
+    profile.setHttpCacheMaximumSize(64 * 1024 * 1024)
+    profile.setSpellCheckEnabled(False)
+    settings = profile.settings()
+    if settings is not None:
+        settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows, True)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, True)
+
+
+def _get_shared_profile() -> QWebEngineProfile:
+    global _SHARED_PROFILE
+    if _SHARED_PROFILE is None:
+        PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        profile = QWebEngineProfile("ember-browser", QApplication.instance())
+        profile.setPersistentStoragePath(str(PROFILE_DIR))
+        profile.setCachePath(str(CACHE_DIR))
+        profile.setPersistentCookiesPolicy(
+            QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies
+        )
+        profile.setUrlRequestInterceptor(_get_tracker_blocker())
+        _configure_profile_settings(profile)
+        _install_auth_detector(profile)
+        _SHARED_PROFILE = profile
+    return _SHARED_PROFILE
+
+
+def _build_auto_auth_js(
+    username: str,
+    password: str,
+    allow_user_step: bool,
+    allow_pw_step: bool,
+) -> str:
+    user_json = json.dumps(username)
+    pw_json = json.dumps(password)
+    allow_user = "true" if allow_user_step else "false"
+    allow_pw = "true" if allow_pw_step else "false"
+    return f"""
+(function() {{
+  const USERNAME = {user_json};
+  const PASSWORD = {pw_json};
+  const ALLOW_USER_STEP = {allow_user};
+  const ALLOW_PW_STEP = {allow_pw};
+
+  if (window.__emberAutoAuthObserver) {{
+    try {{ window.__emberAutoAuthObserver.disconnect(); }} catch (e) {{}}
+    window.__emberAutoAuthObserver = null;
+  }}
+
+  const USER_HINT_RE = /user|email|mail|login|phone|tel|mobile|account|handle|identifier/i;
+  const SEARCH_HINT_RE = /search|query|find/i;
+  const AUTH_URL_RE = /login|signin|sign-in|log-in|auth|account|sso|oauth|session/i;
+  const SUBMIT_TEXT_RE = /^(sign\\s*in|log\\s*in|login|continue|next|submit|enter)$/i;
+
+  function isVisible(el) {{
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {{
+      return false;
+    }}
+    return el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0;
+  }}
+
+  function setNativeValue(el, value) {{
+    try {{
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      if (setter) {{
+        setter.call(el, value);
+      }} else {{
+        el.value = value;
+      }}
+    }} catch (e) {{
+      el.value = value;
+    }}
+    el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+  }}
+
+  function isUserInput(el, strict) {{
+    if (!el || el.tagName !== "INPUT") return false;
+    const t = (el.type || "text").toLowerCase();
+    if (!["text", "email", "tel", ""].includes(t)) return false;
+    if (el.disabled || el.readOnly || !isVisible(el)) return false;
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    const meta = [el.name, el.id, el.placeholder, el.getAttribute("aria-label")].join(" ");
+    if (role === "searchbox" || el.name === "q" || SEARCH_HINT_RE.test(meta)) return false;
+    if (!strict) return true;
+    const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+    return t === "email" || t === "tel" || ac.includes("username") || ac.includes("email") || USER_HINT_RE.test(meta);
+  }}
+
+  function findPasswordInput() {{
+    const inputs = Array.from(document.querySelectorAll('input[type="password"]'));
+    for (const el of inputs) {{
+      if (!el.disabled && !el.readOnly && isVisible(el)) return el;
+    }}
+    return null;
+  }}
+
+  function findUserInput(scope, pwInput, strict) {{
+    const root = scope && scope.querySelectorAll ? scope : document;
+    const candidates = Array.from(root.querySelectorAll("input")).filter((el) => isUserInput(el, false));
+    for (const el of candidates) {{
+      if (isUserInput(el, true)) return el;
+    }}
+    if (strict) return null;
+    if (pwInput) {{
+      const all = Array.from(root.querySelectorAll("input"));
+      const idx = all.indexOf(pwInput);
+      for (let i = idx - 1; i >= 0; i--) {{
+        if (isUserInput(all[i], false)) return all[i];
+      }}
+    }}
+    return candidates.length > 0 ? candidates[0] : null;
+  }}
+
+  function findSubmitButton(scope) {{
+    const root = scope && scope.querySelectorAll ? scope : document;
+    const direct = root.querySelector('button[type="submit"]:not([disabled]), input[type="submit"]:not([disabled])');
+    if (direct && isVisible(direct)) return direct;
+
+    const buttons = Array.from(root.querySelectorAll('button:not([disabled]), input[type="button"]:not([disabled]), [role="button"]'));
+    for (const btn of buttons) {{
+      if (!isVisible(btn)) continue;
+      const type = (btn.getAttribute("type") || "").toLowerCase();
+      if (type === "reset") continue;
+      const txt = (btn.innerText || btn.value || btn.getAttribute("aria-label") || "").trim();
+      if (SUBMIT_TEXT_RE.test(txt)) return btn;
+    }}
+    if (scope && scope.tagName === "FORM") {{
+      const fallback = scope.querySelector('button:not([type="button"]):not([type="reset"]):not([disabled])');
+      if (fallback && isVisible(fallback)) return fallback;
+    }}
+    return null;
+  }}
+
+  function submitForm(form, targetInput) {{
+    const btn = findSubmitButton(form || document);
+    if (btn) {{
+      btn.click();
+      return true;
+    }}
+    if (form && typeof form.requestSubmit === "function") {{
+      try {{ form.requestSubmit(); return true; }} catch (e) {{}}
+    }}
+    if (form && typeof form.submit === "function") {{
+      try {{ form.submit(); return true; }} catch (e) {{}}
+    }}
+    if (targetInput) {{
+      targetInput.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Enter", code: "Enter", keyCode: 13, bubbles: true }}));
+      targetInput.dispatchEvent(new KeyboardEvent("keyup", {{ key: "Enter", code: "Enter", keyCode: 13, bubbles: true }}));
+      return true;
+    }}
+    return false;
+  }}
+
+  function attemptAuth() {{
+    const pwInput = findPasswordInput();
+    if (pwInput && ALLOW_PW_STEP) {{
+      const scope = pwInput.form || document;
+      const userInput = USERNAME ? findUserInput(scope, pwInput, false) : null;
+      if (userInput && userInput.value !== USERNAME) {{
+        setNativeValue(userInput, USERNAME);
+      }}
+      setNativeValue(pwInput, PASSWORD);
+      const step = userInput ? "full" : "pw";
+      console.debug("{AUTO_AUTH_MSG_PREFIX}" + JSON.stringify({{ step: step, origin: location.origin }}));
+      setTimeout(function() {{ submitForm(pwInput.form, pwInput); }}, 120);
+      return true;
+    }}
+
+    if (!pwInput && ALLOW_USER_STEP && USERNAME) {{
+      const isAuthContext = AUTH_URL_RE.test(location.hostname + location.pathname);
+      const userInput = findUserInput(document, null, true);
+      if (userInput) {{
+        const scope = userInput.form || document;
+        const submitBtn = findSubmitButton(scope);
+        if (isAuthContext || submitBtn) {{
+          setNativeValue(userInput, USERNAME);
+          console.debug("{AUTO_AUTH_MSG_PREFIX}" + JSON.stringify({{ step: "user", origin: location.origin }}));
+          setTimeout(function() {{ submitForm(userInput.form, userInput); }}, 120);
+          return true;
+        }}
+      }}
+    }}
+    return false;
+  }}
+
+  if (attemptAuth()) return;
+
+  if (document.body) {{
+    const observer = new MutationObserver(function() {{
+      if (attemptAuth()) {{
+        observer.disconnect();
+        window.__emberAutoAuthObserver = null;
+      }}
+    }});
+    window.__emberAutoAuthObserver = observer;
+    observer.observe(document.body, {{ childList: true, subtree: true }});
+    setTimeout(function() {{
+      if (window.__emberAutoAuthObserver === observer) {{
+        observer.disconnect();
+        window.__emberAutoAuthObserver = null;
+      }}
+    }}, 3500);
+  }}
+}})();
+"""
+
+
+class EmberWebEnginePage(QWebEnginePage):
+    auth_submitted = pyqtSignal(str, str, str, str)
+    auto_auth_triggered = pyqtSignal(str, str)
+
+    def javaScriptConsoleMessage(
+        self,
+        level: QWebEnginePage.JavaScriptConsoleMessageLevel,
+        message: str | None,
+        lineNumber: int,
+        sourceID: str | None,
+    ) -> None:
+        if message and message.startswith(AUTH_MSG_PREFIX):
+            raw = message[len(AUTH_MSG_PREFIX):]
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                return
+            if not isinstance(payload, dict):
+                return
+            url = str(payload.get("url", "")).strip()
+            username = str(payload.get("username", "")).strip()
+            password = str(payload.get("password", ""))
+            parsed = urlparse(url)
+            site = parsed.netloc.strip()
+            if site and password:
+                origin = f"{parsed.scheme}://{site}" if parsed.scheme in ("http", "https") else url
+                self.auth_submitted.emit(site, origin, username, password)
+            return
+        if message and message.startswith(AUTO_AUTH_MSG_PREFIX):
+            raw = message[len(AUTO_AUTH_MSG_PREFIX):]
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                return
+            if isinstance(payload, dict):
+                step = str(payload.get("step", "")).strip()
+                origin = str(payload.get("origin", "")).strip()
+                if step and origin:
+                    self.auto_auth_triggered.emit(step, origin)
+            return
+        super().javaScriptConsoleMessage(level, message, lineNumber, sourceID)
+
+
+@dataclass(frozen=True)
+class FavouriteItem:
+    title: str
+    url: str
+    icon_data: str = ""
+
+
+def _normalize_url(url: str) -> str:
+    return url.strip().rstrip("/")
+
+
+def _icon_to_base64(icon: QIcon | None) -> str:
+    if icon is None or icon.isNull():
+        return ""
+    pixmap = icon.pixmap(32, 32)
+    if pixmap.isNull():
+        return ""
+    data = QByteArray()
+    buf = QBuffer(data)
+    if not buf.open(QIODevice.OpenModeFlag.WriteOnly):
+        return ""
+    saved = pixmap.save(buf, "PNG")
+    buf.close()
+    if not saved or data.isEmpty():
+        return ""
+    return base64.b64encode(bytes(data)).decode("ascii")
+
+
+_DECODED_ICON_CACHE: dict[str, QIcon] = {}
+_DECODED_ICON_CACHE_MAX = 256
+
+
+def _base64_to_icon(icon_data: str) -> QIcon | None:
+    if not icon_data:
+        return None
+    cached = _DECODED_ICON_CACHE.get(icon_data)
+    if cached is not None:
+        return cached
+    try:
+        raw = base64.b64decode(icon_data)
+    except (ValueError, TypeError):
+        return None
+    pixmap = QPixmap()
+    if not pixmap.loadFromData(raw):
+        return None
+    icon = QIcon(pixmap)
+    if len(_DECODED_ICON_CACHE) >= _DECODED_ICON_CACHE_MAX:
+        _DECODED_ICON_CACHE.pop(next(iter(_DECODED_ICON_CACHE)))
+    _DECODED_ICON_CACHE[icon_data] = icon
+    return icon
+
+
+def _draw_globe_icon(painter: QPainter, center: QPointF, color: QColor, radius: float = 6.0) -> None:
+    pen = QPen(color, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawEllipse(center, radius, radius)
+    painter.drawEllipse(center, radius * 0.48, radius)
+    painter.drawLine(
+        QPointF(center.x() - radius + 0.6, center.y()),
+        QPointF(center.x() + radius - 0.6, center.y()),
+    )
+
+
+class FavouritesStore(QObject):
+    changed = pyqtSignal()
+
+    def __init__(self, path: Path = FAVOURITES_PATH, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._path = path
+        self._items: list[FavouriteItem] = []
+        self._nam = QNetworkAccessManager(self)
+        self._nam.setRedirectPolicy(QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy)
+        self._pending_fetches: set[str] = set()
+        self._load()
+        for item in self._items:
+            if not item.icon_data:
+                self._fetch_favicon(item.url)
+
+    def items(self) -> list[FavouriteItem]:
+        return list(self._items)
+
+    def is_favourite(self, url: str) -> bool:
+        target = _normalize_url(url)
+        if not target:
+            return False
+        return any(_normalize_url(item.url) == target for item in self._items)
+
+    def add(self, title: str, url: str, icon: QIcon | None = None) -> None:
+        cleaned_url = url.strip()
+        if not cleaned_url:
+            return
+        target = _normalize_url(cleaned_url)
+        cleaned_title = title.strip() or cleaned_url
+        icon_data = _icon_to_base64(icon)
+        for i, item in enumerate(self._items):
+            if _normalize_url(item.url) == target:
+                self._items[i] = FavouriteItem(
+                    title=cleaned_title,
+                    url=cleaned_url,
+                    icon_data=icon_data or item.icon_data,
+                )
+                self._save()
+                self.changed.emit()
+                if not self._items[i].icon_data:
+                    self._fetch_favicon(cleaned_url)
+                return
+        self._items.append(FavouriteItem(title=cleaned_title, url=cleaned_url, icon_data=icon_data))
+        self._save()
+        self.changed.emit()
+        if not icon_data:
+            self._fetch_favicon(cleaned_url)
+
+    def update_icon(self, url: str, icon: QIcon | None) -> None:
+        icon_data = _icon_to_base64(icon)
+        if not icon_data:
+            return
+        target = _normalize_url(url)
+        for i, item in enumerate(self._items):
+            if _normalize_url(item.url) == target:
+                if item.icon_data != icon_data:
+                    self._items[i] = FavouriteItem(
+                        title=item.title,
+                        url=item.url,
+                        icon_data=icon_data,
+                    )
+                    self._save()
+                    self.changed.emit()
+                return
+
+    def remove(self, url: str) -> None:
+        target = _normalize_url(url)
+        new_items = [item for item in self._items if _normalize_url(item.url) != target]
+        if len(new_items) != len(self._items):
+            self._items = new_items
+            self._save()
+            self.changed.emit()
+
+    def toggle(self, title: str, url: str, icon: QIcon | None = None) -> bool:
+        if self.is_favourite(url):
+            self.remove(url)
+            return False
+        self.add(title, url, icon)
+        return True
+
+    def _fetch_favicon(self, page_url: str, fallback: bool = False) -> None:
+        norm = _normalize_url(page_url)
+        if not fallback:
+            if norm in self._pending_fetches:
+                return
+            self._pending_fetches.add(norm)
+
+        parsed = urlparse(page_url)
+        host = parsed.netloc
+        if not host:
+            self._pending_fetches.discard(norm)
+            return
+
+        if not fallback:
+            scheme = parsed.scheme if parsed.scheme in ("http", "https") else "https"
+            icon_url = f"{scheme}://{host}/favicon.ico"
+        else:
+            icon_url = f"https://www.google.com/s2/favicons?sz=32&domain={quote_plus(host)}"
+
+        request = QNetworkRequest(QUrl(icon_url))
+        reply = self._nam.get(request)
+        reply.finished.connect(
+            lambda r=reply, u=page_url, fb=fallback: self._on_favicon_reply(r, u, fb)
+        )
+
+    def _on_favicon_reply(self, reply: QNetworkReply, page_url: str, fallback: bool) -> None:
+        norm = _normalize_url(page_url)
+        try:
+            if reply.error() == QNetworkReply.NetworkError.NoError:
+                raw = bytes(reply.readAll())
+                pixmap = QPixmap()
+                if raw and pixmap.loadFromData(raw):
+                    self._pending_fetches.discard(norm)
+                    self.update_icon(page_url, QIcon(pixmap))
+                    return
+        finally:
+            reply.deleteLater()
+
+        if not fallback:
+            self._fetch_favicon(page_url, fallback=True)
+        else:
+            self._pending_fetches.discard(norm)
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, list):
+            return
+        loaded: list[FavouriteItem] = []
+        seen: set[str] = set()
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            url = str(entry.get("url", "")).strip()
+            if not url:
+                continue
+            norm = _normalize_url(url)
+            if norm in seen:
+                continue
+            seen.add(norm)
+            title = str(entry.get("title", "")).strip() or url
+            icon_data = str(entry.get("icon", "")).strip()
+            loaded.append(FavouriteItem(title=title, url=url, icon_data=icon_data))
+        self._items = loaded
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            payload = [
+                {"title": item.title, "url": item.url, "icon": item.icon_data}
+                for item in self._items
+            ]
+            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes < 0:
+        return ""
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(value)} B"
+            return f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{num_bytes} B"
+
+
+def _filetype_badge_info(filename: str) -> tuple[str, QColor]:
+    ext = Path(filename).suffix.lstrip(".").upper()
+    label = ext[:4] if ext else "FILE"
+
+    if ext == "PDF":
+        color = QColor("#d93838")
+    elif ext in {"DOC", "DOCX", "ODT", "RTF", "PAGES"}:
+        color = QColor("#3584e4")
+    elif ext in {"XLS", "XLSX", "ODS", "CSV", "NUMBERS"}:
+        color = QColor("#26a269")
+    elif ext in {"PPT", "PPTX", "ODP", "KEY"}:
+        color = QColor("#e66100")
+    elif ext in {"ZIP", "TAR", "GZ", "TGZ", "BZ2", "XZ", "7Z", "RAR", "ZST"}:
+        color = QColor("#c87d14")
+    elif ext in {"PNG", "JPG", "JPEG", "GIF", "WEBP", "SVG", "BMP", "ICO", "AVIF", "HEIC"}:
+        color = QColor("#0d9488")
+    elif ext in {"MP4", "MKV", "WEBM", "MOV", "AVI", "FLV", "M4V"}:
+        color = QColor("#8b5cf6")
+    elif ext in {"MP3", "WAV", "FLAC", "OGG", "M4A", "AAC", "OPUS"}:
+        color = QColor("#d9468f")
+    elif ext in {"PY", "JS", "TS", "TSX", "JSX", "HTML", "CSS", "JSON", "XML", "YAML", "YML", "SH", "C", "CPP", "H", "RS", "GO", "SQL"}:
+        color = QColor("#2563eb")
+    elif ext in {"RPM", "DEB", "EXE", "MSI", "DMG", "ISO", "APPIMAGE", "FLATPAK", "BIN", "APK"}:
+        color = QColor("#5c6b7a")
+    else:
+        color = QColor("#6c7280")
+
+    return label, color
+
+
+def _draw_filetype_icon(painter: QPainter, rect: QRectF, filename: str, theme: ThemeColors) -> None:
+    label, badge_color = _filetype_badge_info(filename)
+
+    x = rect.left()
+    y = rect.top()
+    w = rect.width()
+    h = rect.height()
+    fold = 7.0
+    r = 3.0
+
+    # Document outline with top-right folded dog-ear corner
+    page = QPainterPath()
+    page.moveTo(x + r, y)
+    page.lineTo(x + w - fold, y)
+    page.lineTo(x + w, y + fold)
+    page.lineTo(x + w, y + h - r)
+    page.quadTo(x + w, y + h, x + w - r, y + h)
+    page.lineTo(x + r, y + h)
+    page.quadTo(x, y + h, x, y + h - r)
+    page.lineTo(x, y + r)
+    page.quadTo(x, y, x + r, y)
+    page.closeSubpath()
+
+    painter.setPen(QPen(theme.tab_separator, 1.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    painter.setBrush(theme.toolbar_bg)
+    painter.drawPath(page)
+
+    # Folded corner crease
+    crease = QPainterPath()
+    crease.moveTo(x + w - fold, y)
+    crease.lineTo(x + w - fold, y + fold - 1.0)
+    crease.quadTo(x + w - fold, y + fold, x + w - fold + 1.0, y + fold)
+    crease.lineTo(x + w, y + fold)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPath(crease)
+
+    # Subtle decorative text lines above badge
+    line_pen = QPen(theme.tab_separator, 1.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+    painter.setPen(line_pen)
+    painter.drawLine(QPointF(x + 5.0, y + 9.0), QPointF(x + w - fold - 3.0, y + 9.0))
+    painter.drawLine(QPointF(x + 5.0, y + 13.0), QPointF(x + w - 5.0, y + 13.0))
+
+    # Extension badge pill at bottom of document icon
+    badge_rect = QRectF(x + 2.0, y + h - 13.5, w - 4.0, 11.0)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(badge_color)
+    painter.drawRoundedRect(badge_rect, 2.5, 2.5)
+
+    badge_font = QFont(painter.font())
+    badge_font.setPixelSize(7 if len(label) >= 4 else 8)
+    badge_font.setWeight(QFont.Weight.Bold)
+    painter.setFont(badge_font)
+    painter.setPen(QColor("#ffffff"))
+    painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, label)
+
+
+@dataclass
+class DownloadItem:
+    id: str
+    filename: str
+    file_path: str
+    url: str = ""
+    total_bytes: int = -1
+    received_bytes: int = 0
+    state: str = "completed"  # downloading, completed, cancelled, interrupted
+    timestamp: float = 0.0
+    request: QWebEngineDownloadRequest | None = None
+
+
+class DownloadsStore(QObject):
+    changed = pyqtSignal()
+    item_updated = pyqtSignal(str)
+
+    MAX_HISTORY = 50
+
+    def __init__(
+        self,
+        path: Path = DOWNLOADS_PATH,
+        downloads_dir: Path = DOWNLOADS_DIR,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._path = path
+        self._downloads_dir = downloads_dir
+        self._items: list[DownloadItem] = []
+        self._load()
+
+    def items(self) -> list[DownloadItem]:
+        return list(self._items)
+
+    def has_indeterminate_downloads(self) -> bool:
+        return any(item.state == "downloading" and item.total_bytes <= 0 for item in self._items)
+
+    def _unique_filename(self, suggested: str) -> str:
+        clean_name = Path(suggested).name or "download"
+        target_dir = self._downloads_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        candidate = clean_name
+        stem = Path(clean_name).stem
+        suffix = Path(clean_name).suffix
+        counter = 1
+        while (target_dir / candidate).exists():
+            candidate = f"{stem} ({counter}){suffix}"
+            counter += 1
+        return candidate
+
+    def add_download(self, download: QWebEngineDownloadRequest) -> DownloadItem:
+        suggested = download.downloadFileName() or download.suggestedFileName() or "download"
+        filename = self._unique_filename(suggested)
+        full_path = self._downloads_dir / filename
+
+        download.setDownloadDirectory(str(self._downloads_dir))
+        download.setDownloadFileName(filename)
+        download.accept()
+
+        item = DownloadItem(
+            id=uuid.uuid4().hex,
+            filename=filename,
+            file_path=str(full_path),
+            url=download.url().toString(),
+            total_bytes=download.totalBytes(),
+            received_bytes=download.receivedBytes(),
+            state="downloading",
+            timestamp=time.time(),
+            request=download,
+        )
+        self._items.insert(0, item)
+        self._trim()
+
+        download.receivedBytesChanged.connect(lambda i=item: self._on_progress_changed(i))
+        download.totalBytesChanged.connect(lambda i=item: self._on_progress_changed(i))
+        download.stateChanged.connect(lambda state, i=item: self._on_state_changed(i, state))
+
+        self._save()
+        self.changed.emit()
+        return item
+
+    def _on_progress_changed(self, item: DownloadItem) -> None:
+        req = item.request
+        if req is None:
+            return
+        item.received_bytes = req.receivedBytes()
+        item.total_bytes = req.totalBytes()
+        self.item_updated.emit(item.id)
+
+    def _on_state_changed(self, item: DownloadItem, state: QWebEngineDownloadRequest.DownloadState) -> None:
+        req = item.request
+        if req is not None:
+            item.received_bytes = req.receivedBytes()
+            item.total_bytes = req.totalBytes()
+
+        if state == QWebEngineDownloadRequest.DownloadState.DownloadCompleted:
+            item.state = "completed"
+            if item.total_bytes <= 0:
+                try:
+                    item.total_bytes = Path(item.file_path).stat().st_size
+                except OSError:
+                    item.total_bytes = item.received_bytes
+            item.received_bytes = item.total_bytes
+            item.request = None
+        elif state == QWebEngineDownloadRequest.DownloadState.DownloadCancelled:
+            item.state = "cancelled"
+            item.request = None
+        elif state == QWebEngineDownloadRequest.DownloadState.DownloadInterrupted:
+            item.state = "interrupted"
+            item.request = None
+        else:
+            item.state = "downloading"
+
+        self._save()
+        self.changed.emit()
+
+    def cancel(self, item_id: str) -> None:
+        for item in self._items:
+            if item.id == item_id:
+                req = item.request
+                item.state = "cancelled"
+                item.request = None
+                if req is not None:
+                    req.cancel()
+                self._save()
+                self.changed.emit()
+                return
+
+    def remove(self, item_id: str) -> None:
+        for i, item in enumerate(self._items):
+            if item.id == item_id:
+                if item.request is not None:
+                    req = item.request
+                    item.request = None
+                    req.cancel()
+                self._items.pop(i)
+                self._save()
+                self.changed.emit()
+                return
+
+    def _trim(self) -> None:
+        if len(self._items) > self.MAX_HISTORY:
+            self._items = self._items[: self.MAX_HISTORY]
+
+    def _seed_from_downloads_dir(self) -> list[DownloadItem]:
+        if not self._downloads_dir.is_dir():
+            return []
+        entries: list[tuple[float, Path, int]] = []
+        try:
+            for p in self._downloads_dir.iterdir():
+                if p.name.startswith(".") or not p.is_file():
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                entries.append((st.st_mtime, p, st.st_size))
+        except OSError:
+            return []
+
+        entries.sort(key=lambda e: e[0], reverse=True)
+        seeded: list[DownloadItem] = []
+        for mtime, p, size in entries[:25]:
+            seeded.append(
+                DownloadItem(
+                    id=uuid.uuid4().hex,
+                    filename=p.name,
+                    file_path=str(p),
+                    total_bytes=size,
+                    received_bytes=size,
+                    state="completed",
+                    timestamp=mtime,
+                )
+            )
+        return seeded
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            self._items = self._seed_from_downloads_dir()
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self._items = self._seed_from_downloads_dir()
+            return
+        if not isinstance(raw, list):
+            return
+
+        loaded: list[DownloadItem] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            filename = str(entry.get("filename", "")).strip()
+            file_path = str(entry.get("file_path", "")).strip()
+            if not filename:
+                continue
+            state = str(entry.get("state", "completed"))
+            if state == "downloading":
+                state = "interrupted"
+            loaded.append(
+                DownloadItem(
+                    id=str(entry.get("id", "")).strip() or uuid.uuid4().hex,
+                    filename=filename,
+                    file_path=file_path,
+                    url=str(entry.get("url", "")),
+                    total_bytes=int(entry.get("total_bytes", -1)),
+                    received_bytes=int(entry.get("received_bytes", 0)),
+                    state=state,
+                    timestamp=float(entry.get("timestamp", 0.0)),
+                )
+            )
+        loaded.sort(key=lambda item: item.timestamp, reverse=True)
+        self._items = loaded[: self.MAX_HISTORY]
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            payload = [
+                {
+                    "id": item.id,
+                    "filename": item.filename,
+                    "file_path": item.file_path,
+                    "url": item.url,
+                    "total_bytes": item.total_bytes,
+                    "received_bytes": item.received_bytes,
+                    "state": item.state,
+                    "timestamp": item.timestamp,
+                }
+                for item in self._items[: self.MAX_HISTORY]
+            ]
+            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _format_history_timestamp(ts: float) -> str:
+    if ts <= 0:
+        return ""
+    dt = datetime.fromtimestamp(ts)
+    today = datetime.now().date()
+    entry_date = dt.date()
+    if entry_date == today:
+        return f"Today, {dt:%H:%M}"
+    if entry_date == today - timedelta(days=1):
+        return f"Yesterday, {dt:%H:%M}"
+    return f"{dt:%a}, {dt:%H:%M}"
+
+
+@dataclass
+class HistoryEntry:
+    id: str
+    title: str
+    url: str
+    visited_at: float
+    icon_data: str = ""
+
+
+class HistoryStore(QObject):
+    changed = pyqtSignal()
+
+    def __init__(self, path: Path = HISTORY_PATH, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._path = path
+        self._entries: list[HistoryEntry] = []
+        self._host_icons: dict[str, str] = {}
+        self._dirty_save = False
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(2000)
+        self._save_timer.timeout.connect(self._write_to_disk)
+        self._load()
+
+    @staticmethod
+    def _host_key(url: str) -> str:
+        return urlparse(url).netloc.lower()
+
+    def entries(self) -> list[HistoryEntry]:
+        if self._prune():
+            self._save()
+        return list(self._entries)
+
+    def _prune(self) -> bool:
+        cutoff = time.time() - HISTORY_RETENTION_SECONDS
+        before = len(self._entries)
+        self._entries = [e for e in self._entries if e.visited_at >= cutoff]
+        return len(self._entries) != before
+
+    def record(self, url: str, title: str = "", icon: QIcon | None = None) -> None:
+        cleaned_url = url.strip()
+        parsed = urlparse(cleaned_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return
+
+        now = time.time()
+        self._prune()
+        norm = _normalize_url(cleaned_url)
+        host = parsed.netloc.lower()
+        cleaned_title = title.strip() or parsed.netloc
+        icon_data = _icon_to_base64(icon)
+        if icon_data:
+            self._host_icons[host] = icon_data
+        else:
+            icon_data = self._host_icons.get(host, "")
+
+        # Deduplicate rapid consecutive visits/redirects to the exact same URL
+        if self._entries:
+            top = self._entries[0]
+            if _normalize_url(top.url) == norm and (now - top.visited_at) <= 30.0:
+                top.visited_at = now
+                if title.strip():
+                    top.title = title.strip()
+                if icon_data:
+                    top.icon_data = icon_data
+                self._save()
+                self.changed.emit()
+                return
+
+        self._entries.insert(
+            0,
+            HistoryEntry(
+                id=uuid.uuid4().hex,
+                title=cleaned_title,
+                url=cleaned_url,
+                visited_at=now,
+                icon_data=icon_data,
+            ),
+        )
+        self._save()
+        self.changed.emit()
+
+    def update_title(self, url: str, title: str) -> None:
+        cleaned_title = title.strip()
+        if not cleaned_title or not url.strip():
+            return
+        norm = _normalize_url(url)
+        for entry in self._entries:
+            if _normalize_url(entry.url) == norm:
+                if entry.title != cleaned_title:
+                    entry.title = cleaned_title
+                    self._save()
+                    self.changed.emit()
+                return
+
+    def update_icon(self, url: str, icon: QIcon | None) -> None:
+        icon_data = _icon_to_base64(icon)
+        if not icon_data or not url.strip():
+            return
+        host = self._host_key(url)
+        if host and self._host_icons.get(host) == icon_data:
+            return
+        if host:
+            self._host_icons[host] = icon_data
+        norm = _normalize_url(url)
+        updated = False
+        for entry in self._entries:
+            if (host and self._host_key(entry.url) == host) or _normalize_url(entry.url) == norm:
+                if entry.icon_data != icon_data:
+                    entry.icon_data = icon_data
+                    updated = True
+        if updated:
+            self._save()
+            self.changed.emit()
+
+    def remove(self, entry_id: str) -> None:
+        for i, entry in enumerate(self._entries):
+            if entry.id == entry_id:
+                self._entries.pop(i)
+                self._save()
+                self.changed.emit()
+                return
+
+    def clear(self) -> None:
+        if self._entries or self._host_icons:
+            self._entries.clear()
+            self._host_icons.clear()
+            self._dirty_save = True
+            self.flush()
+            self.changed.emit()
+
+    def flush(self) -> None:
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+        if self._dirty_save:
+            self._write_to_disk()
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+
+        icons_map: dict[str, str] = {}
+        needs_migration = False
+        if isinstance(raw, dict):
+            raw_entries = raw.get("entries", [])
+            raw_icons = raw.get("icons", {})
+            if isinstance(raw_icons, dict):
+                icons_map = {
+                    str(k).strip().lower(): str(v).strip()
+                    for k, v in raw_icons.items()
+                    if str(k).strip() and str(v).strip()
+                }
+        elif isinstance(raw, list):
+            raw_entries = raw
+            needs_migration = True
+        else:
+            return
+
+        if not isinstance(raw_entries, list):
+            return
+
+        cutoff = time.time() - HISTORY_RETENTION_SECONDS
+        loaded: list[HistoryEntry] = []
+        for item in raw_entries:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url", "")).strip()
+            visited_at = float(item.get("visited_at", 0.0))
+            if not url or visited_at < cutoff:
+                continue
+            host = self._host_key(url)
+            item_icon = str(item.get("icon", "")).strip()
+            if item_icon and host and host not in icons_map:
+                icons_map[host] = item_icon
+            icon_data = item_icon or (icons_map.get(host, "") if host else "")
+            title = str(item.get("title", "")).strip() or urlparse(url).netloc or url
+            loaded.append(
+                HistoryEntry(
+                    id=str(item.get("id", "")).strip() or uuid.uuid4().hex,
+                    title=title,
+                    url=url,
+                    visited_at=visited_at,
+                    icon_data=icon_data,
+                )
+            )
+        loaded.sort(key=lambda e: e.visited_at, reverse=True)
+        self._entries = loaded
+        self._host_icons = icons_map
+        if needs_migration or len(loaded) != len(raw_entries):
+            self._save()
+
+    def _save(self) -> None:
+        self._dirty_save = True
+        if not self._save_timer.isActive():
+            self._save_timer.start()
+
+    def _write_to_disk(self) -> None:
+        self._dirty_save = False
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            active_hosts = {self._host_key(e.url) for e in self._entries}
+            compact_icons = {
+                host: b64
+                for host, b64 in self._host_icons.items()
+                if host in active_hosts and b64
+            }
+            self._host_icons = compact_icons
+            payload = {
+                "version": 2,
+                "icons": compact_icons,
+                "entries": [
+                    {
+                        "id": e.id,
+                        "title": e.title,
+                        "url": e.url,
+                        "visited_at": e.visited_at,
+                    }
+                    for e in self._entries
+                ],
+            }
+            self._path.write_text(
+                json.dumps(payload, separators=(",", ":")),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+
+@dataclass
+class PasswordEntry:
+    id: str
+    site: str
+    url: str
+    username: str
+    password: str
+    icon_data: str = ""
+    updated_at: float = 0.0
+
+
+_TWO_PART_TLDS = {
+    "co.uk",
+    "org.uk",
+    "ac.uk",
+    "gov.uk",
+    "com.au",
+    "net.au",
+    "org.au",
+    "co.nz",
+    "co.jp",
+    "com.br",
+    "com.mx",
+    "co.in",
+    "co.za",
+    "com.sg",
+    "com.hk",
+    "co.kr",
+}
+
+
+def _base_domain(host: str) -> str:
+    clean = host.strip().lower().split(":")[0]
+    parts = [p for p in clean.split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    last_two = ".".join(parts[-2:])
+    if last_two in _TWO_PART_TLDS and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return last_two
+
+
+class PasswordsStore(QObject):
+    changed = pyqtSignal()
+
+    def __init__(self, path: Path = PASSWORDS_PATH, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._path = path
+        self._entries: list[PasswordEntry] = []
+        self._load()
+
+    def entries(self) -> list[PasswordEntry]:
+        return list(self._entries)
+
+    def find_for_url(self, url: str) -> PasswordEntry | None:
+        parsed = urlparse(url.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return None
+        netloc = parsed.netloc.lower()
+        host = netloc.split(":")[0]
+        bare = host.removeprefix("www.")
+        root = _base_domain(host)
+
+        # Tier 1: exact netloc match
+        for entry in self._entries:
+            if entry.site.lower() == netloc:
+                return entry
+        # Tier 2: host match ignoring www.
+        for entry in self._entries:
+            entry_host = entry.site.lower().split(":")[0].removeprefix("www.")
+            if entry_host == bare:
+                return entry
+        # Tier 3: same registrable base domain (e.g. accounts.example.com <-> example.com)
+        if "." in root:
+            for entry in self._entries:
+                if _base_domain(entry.site) == root:
+                    return entry
+        return None
+
+    def has_exact(self, site: str, username: str, password: str) -> bool:
+        target_site = site.strip().lower()
+        target_user = username.strip()
+        return any(
+            e.site.lower() == target_site and e.username == target_user and e.password == password
+            for e in self._entries
+        )
+
+    def has_account(self, site: str, username: str) -> bool:
+        target_site = site.strip().lower()
+        target_user = username.strip()
+        return any(e.site.lower() == target_site and e.username == target_user for e in self._entries)
+
+    def save_entry(
+        self,
+        site: str,
+        url: str,
+        username: str,
+        password: str,
+        icon: QIcon | None = None,
+    ) -> None:
+        cleaned_site = site.strip().lower()
+        cleaned_url = url.strip() or f"https://{cleaned_site}"
+        cleaned_user = username.strip()
+        if not cleaned_site or not password:
+            return
+
+        now = time.time()
+        icon_data = _icon_to_base64(icon)
+        for i, entry in enumerate(self._entries):
+            if entry.site.lower() == cleaned_site and entry.username == cleaned_user:
+                self._entries[i] = PasswordEntry(
+                    id=entry.id,
+                    site=cleaned_site,
+                    url=cleaned_url,
+                    username=cleaned_user,
+                    password=password,
+                    icon_data=icon_data or entry.icon_data,
+                    updated_at=now,
+                )
+                self._entries.sort(key=lambda e: e.updated_at, reverse=True)
+                self._save()
+                self.changed.emit()
+                return
+
+        self._entries.insert(
+            0,
+            PasswordEntry(
+                id=uuid.uuid4().hex,
+                site=cleaned_site,
+                url=cleaned_url,
+                username=cleaned_user,
+                password=password,
+                icon_data=icon_data,
+                updated_at=now,
+            ),
+        )
+        self._save()
+        self.changed.emit()
+
+    def update_icon(self, url: str, icon: QIcon | None) -> None:
+        icon_data = _icon_to_base64(icon)
+        if not icon_data or not url.strip():
+            return
+        site = urlparse(url).netloc.strip().lower()
+        if not site:
+            return
+        updated = False
+        for entry in self._entries:
+            if entry.site.lower() == site and entry.icon_data != icon_data:
+                entry.icon_data = icon_data
+                updated = True
+        if updated:
+            self._save()
+            self.changed.emit()
+
+    def remove(self, entry_id: str) -> None:
+        for i, entry in enumerate(self._entries):
+            if entry.id == entry_id:
+                self._entries.pop(i)
+                self._save()
+                self.changed.emit()
+                return
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, list):
+            return
+
+        loaded: list[PasswordEntry] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            site = str(item.get("site", "")).strip().lower()
+            password = str(item.get("password", ""))
+            if not site or not password:
+                continue
+            loaded.append(
+                PasswordEntry(
+                    id=str(item.get("id", "")).strip() or uuid.uuid4().hex,
+                    site=site,
+                    url=str(item.get("url", "")).strip() or f"https://{site}",
+                    username=str(item.get("username", "")).strip(),
+                    password=password,
+                    icon_data=str(item.get("icon", "")).strip(),
+                    updated_at=float(item.get("updated_at", 0.0)),
+                )
+            )
+        loaded.sort(key=lambda e: e.updated_at, reverse=True)
+        self._entries = loaded
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            payload = [
+                {
+                    "id": e.id,
+                    "site": e.site,
+                    "url": e.url,
+                    "username": e.username,
+                    "password": e.password,
+                    "icon": e.icon_data,
+                    "updated_at": e.updated_at,
+                }
+                for e in self._entries
+            ]
+            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            try:
+                os.chmod(self._path, 0o600)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+
+DEFAULT_SHORTCUTS: tuple[tuple[str, str], ...] = (
+    ("YouTube", "https://www.youtube.com"),
+    ("Spotify", "https://open.spotify.com"),
+    ("Discord", "https://discord.com/app"),
+)
+
+
+@dataclass
+class ShortcutItem:
+    id: str
+    title: str
+    url: str
+    icon_data: str = ""
+
+
+class ShortcutsStore(QObject):
+    changed = pyqtSignal()
+
+    def __init__(self, path: Path = SHORTCUTS_PATH, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._path = path
+        self._items: list[ShortcutItem] = []
+        self._nam = QNetworkAccessManager(self)
+        self._nam.setRedirectPolicy(QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy)
+        self._pending_fetches: set[str] = set()
+        self._load()
+        for item in self._items:
+            if not item.icon_data:
+                self._fetch_favicon(item.url)
+
+    def items(self) -> list[ShortcutItem]:
+        return list(self._items)
+
+    def add(self, title: str, url: str, icon: QIcon | None = None) -> None:
+        cleaned_url = url.strip()
+        parsed = urlparse(cleaned_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return
+        target = _normalize_url(cleaned_url)
+        cleaned_title = title.strip() or parsed.netloc
+        icon_data = _icon_to_base64(icon)
+
+        for i, item in enumerate(self._items):
+            if _normalize_url(item.url) == target:
+                self._items[i] = ShortcutItem(
+                    id=item.id,
+                    title=cleaned_title,
+                    url=cleaned_url,
+                    icon_data=icon_data or item.icon_data,
+                )
+                self._save()
+                self.changed.emit()
+                if not self._items[i].icon_data:
+                    self._fetch_favicon(cleaned_url)
+                return
+
+        self._items.append(
+            ShortcutItem(
+                id=uuid.uuid4().hex,
+                title=cleaned_title,
+                url=cleaned_url,
+                icon_data=icon_data,
+            )
+        )
+        self._save()
+        self.changed.emit()
+        if not icon_data:
+            self._fetch_favicon(cleaned_url)
+
+    def remove(self, item_id: str) -> None:
+        for i, item in enumerate(self._items):
+            if item.id == item_id:
+                self._items.pop(i)
+                self._save()
+                self.changed.emit()
+                return
+
+    def update_icon(self, url: str, icon: QIcon | None) -> None:
+        icon_data = _icon_to_base64(icon)
+        if not icon_data or not url.strip():
+            return
+        target_host = urlparse(url).netloc.lower().removeprefix("www.")
+        target_norm = _normalize_url(url)
+        updated = False
+        for item in self._items:
+            item_host = urlparse(item.url).netloc.lower().removeprefix("www.")
+            if (_normalize_url(item.url) == target_norm or (target_host and item_host == target_host)) and item.icon_data != icon_data:
+                item.icon_data = icon_data
+                updated = True
+        if updated:
+            self._save()
+            self.changed.emit()
+
+    def _fetch_favicon(self, page_url: str, fallback: bool = False) -> None:
+        norm = _normalize_url(page_url)
+        if not fallback:
+            if norm in self._pending_fetches:
+                return
+            self._pending_fetches.add(norm)
+
+        parsed = urlparse(page_url)
+        host = parsed.netloc
+        if not host:
+            self._pending_fetches.discard(norm)
+            return
+
+        if not fallback:
+            icon_url = f"https://www.google.com/s2/favicons?sz=64&domain={quote_plus(host)}"
+        else:
+            scheme = parsed.scheme if parsed.scheme in ("http", "https") else "https"
+            icon_url = f"{scheme}://{host}/favicon.ico"
+
+        request = QNetworkRequest(QUrl(icon_url))
+        reply = self._nam.get(request)
+        reply.finished.connect(
+            lambda r=reply, u=page_url, fb=fallback: self._on_favicon_reply(r, u, fb)
+        )
+
+    def _on_favicon_reply(self, reply: QNetworkReply, page_url: str, fallback: bool) -> None:
+        norm = _normalize_url(page_url)
+        try:
+            if reply.error() == QNetworkReply.NetworkError.NoError:
+                raw = bytes(reply.readAll())
+                pixmap = QPixmap()
+                if raw and pixmap.loadFromData(raw):
+                    self._pending_fetches.discard(norm)
+                    self.update_icon(page_url, QIcon(pixmap))
+                    return
+        finally:
+            reply.deleteLater()
+
+        if not fallback:
+            self._fetch_favicon(page_url, fallback=True)
+        else:
+            self._pending_fetches.discard(norm)
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            self._items = [
+                ShortcutItem(id=uuid.uuid4().hex, title=title, url=url)
+                for title, url in DEFAULT_SHORTCUTS
+            ]
+            self._save()
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self._items = [
+                ShortcutItem(id=uuid.uuid4().hex, title=title, url=url)
+                for title, url in DEFAULT_SHORTCUTS
+            ]
+            return
+        if not isinstance(raw, list):
+            return
+        loaded: list[ShortcutItem] = []
+        seen: set[str] = set()
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            url = str(entry.get("url", "")).strip()
+            if not url:
+                continue
+            norm = _normalize_url(url)
+            if norm in seen:
+                continue
+            seen.add(norm)
+            title = str(entry.get("title", "")).strip() or urlparse(url).netloc or url
+            loaded.append(
+                ShortcutItem(
+                    id=str(entry.get("id", "")).strip() or uuid.uuid4().hex,
+                    title=title,
+                    url=url,
+                    icon_data=str(entry.get("icon", "")).strip(),
+                )
+            )
+        self._items = loaded
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            payload = [
+                {
+                    "id": item.id,
+                    "title": item.title,
+                    "url": item.url,
+                    "icon": item.icon_data,
+                }
+                for item in self._items
+            ]
+            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _ensure_desktop_entry() -> bool:
+    if getattr(sys, "frozen", False):
+        exec_line = f'"{Path(sys.executable).resolve()}" %u'
+    else:
+        launcher = shutil.which("ember-browser")
+        if launcher:
+            exec_line = f'"{launcher}" %u'
+        else:
+            script_path = Path(__file__).resolve()
+            python_exec = sys.executable or "python3"
+            exec_line = f'"{python_exec}" "{script_path}" %u'
+
+    content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Ember Browser\n"
+        "Comment=Ember Web Browser\n"
+        f"Exec={exec_line}\n"
+        f"Icon={APP_ICON_PATH}\n"
+        "Terminal=false\n"
+        "Categories=Network;WebBrowser;\n"
+        "MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;\n"
+        "StartupWMClass=ember-browser\n"
+    )
+    try:
+        DESKTOP_ENTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        DESKTOP_ENTRY_PATH.write_text(content, encoding="utf-8")
+    except OSError:
+        return False
+
+    updater = shutil.which("update-desktop-database")
+    if updater:
+        try:
+            subprocess.run(
+                [updater, str(DESKTOP_ENTRY_PATH.parent)],
+                capture_output=True,
+                timeout=2.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return True
+
+
+def _read_mimeapps_default(mime_type: str) -> str:
+    if not MIMEAPPS_PATH.is_file():
+        return ""
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    try:
+        parser.read(MIMEAPPS_PATH, encoding="utf-8")
+    except (OSError, configparser.Error):
+        return ""
+    if parser.has_option("Default Applications", mime_type):
+        return parser.get("Default Applications", mime_type).strip()
+    return ""
+
+
+def _write_mimeapps_default(desktop_name: str) -> bool:
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    if MIMEAPPS_PATH.is_file():
+        try:
+            parser.read(MIMEAPPS_PATH, encoding="utf-8")
+        except (OSError, configparser.Error):
+            pass
+    if not parser.has_section("Default Applications"):
+        parser.add_section("Default Applications")
+    for mime in (
+        "x-scheme-handler/http",
+        "x-scheme-handler/https",
+        "text/html",
+        "application/xhtml+xml",
+    ):
+        parser.set("Default Applications", mime, desktop_name)
+    try:
+        MIMEAPPS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with MIMEAPPS_PATH.open("w", encoding="utf-8") as fh:
+            parser.write(fh, space_around_delimiters=False)
+        return True
+    except OSError:
+        return False
+
+
+def is_default_browser() -> bool:
+    xdg_settings = shutil.which("xdg-settings")
+    if xdg_settings:
+        try:
+            res = subprocess.run(
+                [xdg_settings, "get", "default-web-browser"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            out = res.stdout.strip()
+            if res.returncode == 0 and out:
+                return out == DESKTOP_ENTRY_NAME
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    xdg_mime = shutil.which("xdg-mime")
+    if xdg_mime:
+        try:
+            http_res = subprocess.run(
+                [xdg_mime, "query", "default", "x-scheme-handler/http"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            https_res = subprocess.run(
+                [xdg_mime, "query", "default", "x-scheme-handler/https"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if http_res.returncode == 0 and https_res.returncode == 0:
+                return (
+                    http_res.stdout.strip() == DESKTOP_ENTRY_NAME
+                    and https_res.stdout.strip() == DESKTOP_ENTRY_NAME
+                )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return (
+        _read_mimeapps_default("x-scheme-handler/http") == DESKTOP_ENTRY_NAME
+        and _read_mimeapps_default("x-scheme-handler/https") == DESKTOP_ENTRY_NAME
+    )
+
+
+def set_as_default_browser() -> bool:
+    _ensure_desktop_entry()
+    applied = False
+
+    xdg_settings = shutil.which("xdg-settings")
+    if xdg_settings:
+        try:
+            res = subprocess.run(
+                [xdg_settings, "set", "default-web-browser", DESKTOP_ENTRY_NAME],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                applied = True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    xdg_mime = shutil.which("xdg-mime")
+    if xdg_mime:
+        try:
+            res = subprocess.run(
+                [
+                    xdg_mime,
+                    "default",
+                    DESKTOP_ENTRY_NAME,
+                    "x-scheme-handler/http",
+                    "x-scheme-handler/https",
+                    "text/html",
+                    "application/xhtml+xml",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                applied = True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if not applied:
+        _write_mimeapps_default(DESKTOP_ENTRY_NAME)
+
+    return is_default_browser()
+
+
+def _star_path(cx: float, cy: float, outer_r: float, inner_r: float) -> QPainterPath:
+    star = QPainterPath()
+    for i in range(10):
+        angle = math.radians(-90 + i * 36)
+        radius = outer_r if i % 2 == 0 else inner_r
+        px = cx + radius * math.cos(angle)
+        py = cy + radius * math.sin(angle)
+        if i == 0:
+            star.moveTo(px, py)
+        else:
+            star.lineTo(px, py)
+    star.closeSubpath()
+    return star
+
+
+@dataclass(frozen=True)
+class SearchEngine:
+    key: str
+    name: str
+    home_url: str
+    search_template: str
+    badge_color: str
+    monogram: str
+
+    def domain(self) -> str:
+        return urlparse(self.home_url).netloc.removeprefix("www.") or self.home_url
+
+    def build_search_url(self, query: str) -> str:
+        encoded = quote_plus(query)
+        if "{query}" in self.search_template:
+            return self.search_template.replace("{query}", encoded)
+        if "%s" in self.search_template:
+            return self.search_template.replace("%s", encoded)
+        return f"{self.search_template}{encoded}"
+
+
+SEARCH_ENGINES: tuple[SearchEngine, ...] = (
+    SearchEngine(
+        key="google",
+        name="Google",
+        home_url="https://google.com",
+        search_template="https://www.google.com/search?q=%s",
+        badge_color="#4285f4",
+        monogram="G",
+    ),
+    SearchEngine(
+        key="duckduckgo",
+        name="DuckDuckGo",
+        home_url="https://duckduckgo.com",
+        search_template="https://duckduckgo.com/?q=%s",
+        badge_color="#de5833",
+        monogram="D",
+    ),
+    SearchEngine(
+        key="brave",
+        name="Brave Search",
+        home_url="https://search.brave.com",
+        search_template="https://search.brave.com/search?q=%s",
+        badge_color="#fb542b",
+        monogram="B",
+    ),
+    SearchEngine(
+        key="startpage",
+        name="Startpage",
+        home_url="https://www.startpage.com",
+        search_template="https://www.startpage.com/sp/search?query=%s",
+        badge_color="#6573ff",
+        monogram="S",
+    ),
+    SearchEngine(
+        key="kagi",
+        name="Kagi",
+        home_url="https://kagi.com",
+        search_template="https://kagi.com/search?q=%s",
+        badge_color="#e5a00d",
+        monogram="K",
+    ),
+    SearchEngine(
+        key="bing",
+        name="Bing",
+        home_url="https://www.bing.com",
+        search_template="https://www.bing.com/search?q=%s",
+        badge_color="#00809d",
+        monogram="b",
+    ),
+    SearchEngine(
+        key="ecosia",
+        name="Ecosia",
+        home_url="https://www.ecosia.org",
+        search_template="https://www.ecosia.org/search?q=%s",
+        badge_color="#36a65b",
+        monogram="E",
+    ),
+    SearchEngine(
+        key="qwant",
+        name="Qwant",
+        home_url="https://www.qwant.com",
+        search_template="https://www.qwant.com/?q=%s",
+        badge_color="#5c97ff",
+        monogram="Q",
+    ),
+)
+
+_SEARCH_ENGINE_MAP: dict[str, SearchEngine] = {e.key: e for e in SEARCH_ENGINES}
+
+
+class SearchEngineStore(QObject):
+    changed = pyqtSignal()
+    icons_changed = pyqtSignal()
+
+    def __init__(self, path: Path = SEARCH_ENGINE_PATH, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._path = path
+        self._key = "google"
+        self._custom_name = ""
+        self._custom_template = ""
+        self._icons: dict[str, str] = {}
+        self._icon_cache: dict[str, QIcon] = {}
+        self._nam = QNetworkAccessManager(self)
+        self._nam.setRedirectPolicy(QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy)
+        self._pending_fetches: set[str] = set()
+        self._load()
+        for engine in SEARCH_ENGINES:
+            if not self._icons.get(engine.key):
+                self._fetch_engine_icon(engine)
+
+    def current_key(self) -> str:
+        return self._key
+
+    def custom_values(self) -> tuple[str, str]:
+        return self._custom_name, self._custom_template
+
+    def icon_for(self, key: str) -> QIcon | None:
+        cached = self._icon_cache.get(key)
+        if cached is not None:
+            return cached
+        data = self._icons.get(key, "")
+        if not data:
+            return None
+        icon = _base64_to_icon(data)
+        if icon is not None:
+            self._icon_cache[key] = icon
+        return icon
+
+    def _fetch_engine_icon(self, engine: SearchEngine, fallback: bool = False) -> None:
+        if not fallback:
+            if engine.key in self._pending_fetches:
+                return
+            self._pending_fetches.add(engine.key)
+
+        host = urlparse(engine.home_url).netloc
+        if not host:
+            self._pending_fetches.discard(engine.key)
+            return
+
+        if not fallback:
+            icon_url = f"https://www.google.com/s2/favicons?sz=64&domain={quote_plus(host)}"
+        else:
+            icon_url = f"https://{host}/favicon.ico"
+
+        request = QNetworkRequest(QUrl(icon_url))
+        reply = self._nam.get(request)
+        reply.finished.connect(
+            lambda r=reply, e=engine, fb=fallback: self._on_icon_reply(r, e, fb)
+        )
+
+    def _on_icon_reply(self, reply: QNetworkReply, engine: SearchEngine, fallback: bool) -> None:
+        try:
+            if reply.error() == QNetworkReply.NetworkError.NoError:
+                raw = bytes(reply.readAll())
+                pixmap = QPixmap()
+                if raw and pixmap.loadFromData(raw):
+                    icon = QIcon(pixmap)
+                    icon_data = _icon_to_base64(icon)
+                    if icon_data:
+                        self._pending_fetches.discard(engine.key)
+                        self._icons[engine.key] = icon_data
+                        self._icon_cache[engine.key] = icon
+                        self._save()
+                        self.icons_changed.emit()
+                        return
+        finally:
+            reply.deleteLater()
+
+        if not fallback:
+            self._fetch_engine_icon(engine, fallback=True)
+        else:
+            self._pending_fetches.discard(engine.key)
+
+    def current_engine(self) -> SearchEngine:
+        if self._key == "custom" and self._custom_template:
+            parsed = urlparse(self._custom_template.replace("%s", "test").replace("{query}", "test"))
+            home = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else HOME_URL
+            name = self._custom_name.strip() or parsed.netloc or "Custom"
+            return SearchEngine(
+                key="custom",
+                name=name,
+                home_url=home,
+                search_template=self._custom_template,
+                badge_color="#6c7280",
+                monogram=name[0].upper() if name else "C",
+            )
+        return _SEARCH_ENGINE_MAP.get(self._key, SEARCH_ENGINES[0])
+
+    def set_preset(self, key: str) -> None:
+        if key not in _SEARCH_ENGINE_MAP:
+            return
+        if self._key == key:
+            return
+        self._key = key
+        self._save()
+        self.changed.emit()
+
+    def set_custom(self, name: str, template: str) -> tuple[bool, str]:
+        cleaned_template = template.strip()
+        if not cleaned_template:
+            return False, "Enter a search URL template (e.g. https://example.com/search?q=%s)."
+        if "%s" not in cleaned_template and "{query}" not in cleaned_template:
+            return False, "Include %s or {query} where the search terms go."
+        test_url = cleaned_template.replace("%s", "test").replace("{query}", "test")
+        parsed = urlparse(test_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False, "URL must start with http:// or https:// and include a valid domain."
+
+        self._custom_name = name.strip() or parsed.netloc.removeprefix("www.")
+        self._custom_template = cleaned_template
+        self._key = "custom"
+        self._save()
+        self.changed.emit()
+        return True, ""
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        key = str(raw.get("engine", "google")).strip().lower()
+        custom_name = str(raw.get("custom_name", "")).strip()
+        custom_template = str(raw.get("custom_template", "")).strip()
+        self._custom_name = custom_name
+        self._custom_template = custom_template
+        icons = raw.get("icons", {})
+        if isinstance(icons, dict):
+            self._icons = {
+                str(k): str(v).strip()
+                for k, v in icons.items()
+                if isinstance(k, str) and str(v).strip()
+            }
+        if key == "custom" and custom_template:
+            self._key = "custom"
+        elif key in _SEARCH_ENGINE_MAP:
+            self._key = key
+        else:
+            self._key = "google"
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "engine": self._key,
+                "custom_name": self._custom_name,
+                "custom_template": self._custom_template,
+                "icons": self._icons,
+            }
+            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+
+_SHARED_SEARCH_ENGINE_STORE: SearchEngineStore | None = None
+
+
+def _get_search_engine_store() -> SearchEngineStore:
+    global _SHARED_SEARCH_ENGINE_STORE
+    if _SHARED_SEARCH_ENGINE_STORE is None:
+        _SHARED_SEARCH_ENGINE_STORE = SearchEngineStore(parent=QApplication.instance())
+    return _SHARED_SEARCH_ENGINE_STORE
+
+
+def resolve_url(text: str, engine: SearchEngine | None = None) -> QUrl:
+    active_engine = engine or SEARCH_ENGINES[0]
+    stripped = text.strip()
+    if not stripped:
+        return QUrl(active_engine.home_url)
+    if " " not in stripped:
+        if "://" in stripped:
+            return QUrl(stripped)
+        if stripped.startswith("localhost") or stripped.startswith("127.0.0.1"):
+            return QUrl(f"http://{stripped}")
+        if "." in stripped:
+            return QUrl(f"https://{stripped}")
+    return QUrl(active_engine.build_search_url(stripped))
+
+
+@dataclass(frozen=True)
+class ThemeColors:
+    background: QColor
+    toolbar_bg: QColor
+    foreground: QColor
+    muted_foreground: QColor
+    border: QColor
+    tab_divider: QColor
+    tab_separator: QColor
+    tab_hover_bg: QColor
+    button_hover: QColor
+    button_pressed: QColor
+    close_hover: QColor
+    close_pressed: QColor
+    close_hover_fg: QColor
+    search_bg: QColor
+    search_hover_bg: QColor
+    search_focus_bg: QColor
+    search_border: QColor
+    accent: QColor
+
+
+LIGHT_THEME = ThemeColors(
+    background=QColor("#eef0f4"),
+    toolbar_bg=QColor("#ffffff"),
+    foreground=QColor("#2e2e2e"),
+    muted_foreground=QColor("#686b73"),
+    border=QColor("#cfd4dc"),
+    tab_divider=QColor("#d7dbe2"),
+    tab_separator=QColor("#c5cad3"),
+    tab_hover_bg=QColor(0, 0, 0, 14),
+    button_hover=QColor(0, 0, 0, 18),
+    button_pressed=QColor(0, 0, 0, 34),
+    close_hover=QColor("#e01b24"),
+    close_pressed=QColor("#c01c28"),
+    close_hover_fg=QColor("#ffffff"),
+    search_bg=QColor("#f1f3f6"),
+    search_hover_bg=QColor("#e8ebf0"),
+    search_focus_bg=QColor("#ffffff"),
+    search_border=QColor(0, 0, 0, 18),
+    accent=QColor("#3584e4"),
+)
+
+DARK_THEME = ThemeColors(
+    background=QColor("#1f2024"),
+    toolbar_bg=QColor("#303136"),
+    foreground=QColor("#f2f2f2"),
+    muted_foreground=QColor("#a0a4ae"),
+    border=QColor("#3a3c42"),
+    tab_divider=QColor("#3e4047"),
+    tab_separator=QColor("#454851"),
+    tab_hover_bg=QColor(255, 255, 255, 16),
+    button_hover=QColor(255, 255, 255, 22),
+    button_pressed=QColor(255, 255, 255, 38),
+    close_hover=QColor("#e01b24"),
+    close_pressed=QColor("#c01c28"),
+    close_hover_fg=QColor("#ffffff"),
+    search_bg=QColor("#202124"),
+    search_hover_bg=QColor("#26272b"),
+    search_focus_bg=QColor("#191a1d"),
+    search_border=QColor(255, 255, 255, 20),
+    accent=QColor("#62a0ea"),
+)
+
+
+@dataclass(frozen=True)
+class ThemePreset:
+    key: str
+    name: str
+    description: str
+    light: ThemeColors
+    dark: ThemeColors
+
+
+def _make_light_theme(
+    background: str,
+    toolbar_bg: str,
+    foreground: str,
+    muted_foreground: str,
+    border: str,
+    tab_divider: str,
+    tab_separator: str,
+    search_bg: str,
+    search_hover_bg: str,
+    search_focus_bg: str,
+    accent: str,
+) -> ThemeColors:
+    return ThemeColors(
+        background=QColor(background),
+        toolbar_bg=QColor(toolbar_bg),
+        foreground=QColor(foreground),
+        muted_foreground=QColor(muted_foreground),
+        border=QColor(border),
+        tab_divider=QColor(tab_divider),
+        tab_separator=QColor(tab_separator),
+        tab_hover_bg=QColor(0, 0, 0, 14),
+        button_hover=QColor(0, 0, 0, 18),
+        button_pressed=QColor(0, 0, 0, 34),
+        close_hover=QColor("#e01b24"),
+        close_pressed=QColor("#c01c28"),
+        close_hover_fg=QColor("#ffffff"),
+        search_bg=QColor(search_bg),
+        search_hover_bg=QColor(search_hover_bg),
+        search_focus_bg=QColor(search_focus_bg),
+        search_border=QColor(0, 0, 0, 18),
+        accent=QColor(accent),
+    )
+
+
+def _make_dark_theme(
+    background: str,
+    toolbar_bg: str,
+    foreground: str,
+    muted_foreground: str,
+    border: str,
+    tab_divider: str,
+    tab_separator: str,
+    search_bg: str,
+    search_hover_bg: str,
+    search_focus_bg: str,
+    accent: str,
+) -> ThemeColors:
+    return ThemeColors(
+        background=QColor(background),
+        toolbar_bg=QColor(toolbar_bg),
+        foreground=QColor(foreground),
+        muted_foreground=QColor(muted_foreground),
+        border=QColor(border),
+        tab_divider=QColor(tab_divider),
+        tab_separator=QColor(tab_separator),
+        tab_hover_bg=QColor(255, 255, 255, 16),
+        button_hover=QColor(255, 255, 255, 22),
+        button_pressed=QColor(255, 255, 255, 38),
+        close_hover=QColor("#e01b24"),
+        close_pressed=QColor("#c01c28"),
+        close_hover_fg=QColor("#ffffff"),
+        search_bg=QColor(search_bg),
+        search_hover_bg=QColor(search_hover_bg),
+        search_focus_bg=QColor(search_focus_bg),
+        search_border=QColor(255, 255, 255, 20),
+        accent=QColor(accent),
+    )
+
+
+THEME_PRESETS: tuple[ThemePreset, ...] = (
+    ThemePreset(
+        key="default",
+        name="Default",
+        description="Clean neutral slate & blue",
+        light=LIGHT_THEME,
+        dark=DARK_THEME,
+    ),
+    ThemePreset(
+        key="ember",
+        name="Ember",
+        description="Warm amber, peach & dusk",
+        light=_make_light_theme(
+            background="#f6ede6",
+            toolbar_bg="#fffaf6",
+            foreground="#33261f",
+            muted_foreground="#7a675c",
+            border="#dfd0c5",
+            tab_divider="#e5d7cd",
+            tab_separator="#d6c4b8",
+            search_bg="#f2e7df",
+            search_hover_bg="#eadbd0",
+            search_focus_bg="#ffffff",
+            accent="#d96b38",
+        ),
+        dark=_make_dark_theme(
+            background="#221c1a",
+            toolbar_bg="#332926",
+            foreground="#f6ece7",
+            muted_foreground="#b59f95",
+            border="#453733",
+            tab_divider="#4a3b36",
+            tab_separator="#56443e",
+            search_bg="#241d1b",
+            search_hover_bg="#2b2320",
+            search_focus_bg="#1b1614",
+            accent="#f08a58",
+        ),
+    ),
+    ThemePreset(
+        key="ocean",
+        name="Ocean",
+        description="Cool coastal teal & deep navy",
+        light=_make_light_theme(
+            background="#e7f1f5",
+            toolbar_bg="#f8fcfd",
+            foreground="#1d2f38",
+            muted_foreground="#5c7480",
+            border="#c4d9e2",
+            tab_divider="#cfe0e8",
+            tab_separator="#bdd3dd",
+            search_bg="#e6f0f4",
+            search_hover_bg="#dce8ee",
+            search_focus_bg="#ffffff",
+            accent="#168aad",
+        ),
+        dark=_make_dark_theme(
+            background="#162027",
+            toolbar_bg="#22313b",
+            foreground="#eaf4f8",
+            muted_foreground="#96aebc",
+            border="#2f424f",
+            tab_divider="#344856",
+            tab_separator="#3e5565",
+            search_bg="#18232b",
+            search_hover_bg="#1d2a33",
+            search_focus_bg="#111a20",
+            accent="#4cc3d9",
+        ),
+    ),
+    ThemePreset(
+        key="forest",
+        name="Forest",
+        description="Soft botanical sage & pine",
+        light=_make_light_theme(
+            background="#ebf2ec",
+            toolbar_bg="#f9fcf9",
+            foreground="#203025",
+            muted_foreground="#5f7465",
+            border="#c9dacb",
+            tab_divider="#d2e1d4",
+            tab_separator="#c0d3c3",
+            search_bg="#e8f0e9",
+            search_hover_bg="#dde8df",
+            search_focus_bg="#ffffff",
+            accent="#2a8f5b",
+        ),
+        dark=_make_dark_theme(
+            background="#18221c",
+            toolbar_bg="#24332a",
+            foreground="#ecf5ee",
+            muted_foreground="#99b0a0",
+            border="#32463a",
+            tab_divider="#374c3f",
+            tab_separator="#415a4b",
+            search_bg="#19241e",
+            search_hover_bg="#1f2c24",
+            search_focus_bg="#121b16",
+            accent="#52c488",
+        ),
+    ),
+    ThemePreset(
+        key="lavender",
+        name="Lavender",
+        description="Airy lilac & midnight plum",
+        light=_make_light_theme(
+            background="#f0ecf7",
+            toolbar_bg="#fbf9fe",
+            foreground="#2c243a",
+            muted_foreground="#6f6582",
+            border="#d5cde6",
+            tab_divider="#ddd6ec",
+            tab_separator="#ccc3df",
+            search_bg="#eeeaf6",
+            search_hover_bg="#e4def0",
+            search_focus_bg="#ffffff",
+            accent="#7c5ce6",
+        ),
+        dark=_make_dark_theme(
+            background="#1e1a27",
+            toolbar_bg="#2d273a",
+            foreground="#f2eef9",
+            muted_foreground="#a89ebd",
+            border="#3d354f",
+            tab_divider="#433a56",
+            tab_separator="#4f4566",
+            search_bg="#201c2a",
+            search_hover_bg="#272233",
+            search_focus_bg="#17141f",
+            accent="#a78bfa",
+        ),
+    ),
+    ThemePreset(
+        key="rose",
+        name="Rose",
+        description="Muted blush & velvet berry",
+        light=_make_light_theme(
+            background="#f6ecee",
+            toolbar_bg="#fffafb",
+            foreground="#352228",
+            muted_foreground="#7d616a",
+            border="#e2ced4",
+            tab_divider="#e8d6dc",
+            tab_separator="#dac3cb",
+            search_bg="#f4e8ec",
+            search_hover_bg="#ebdce1",
+            search_focus_bg="#ffffff",
+            accent="#cf4a74",
+        ),
+        dark=_make_dark_theme(
+            background="#241a1e",
+            toolbar_bg="#36272d",
+            foreground="#f8edf1",
+            muted_foreground="#b89ca6",
+            border="#49353d",
+            tab_divider="#4f3a43",
+            tab_separator="#5d444f",
+            search_bg="#261c20",
+            search_hover_bg="#2e2227",
+            search_focus_bg="#1c1417",
+            accent="#f0749b",
+        ),
+    ),
+    ThemePreset(
+        key="midnight",
+        name="Midnight",
+        description="Crisp silver & deep ink indigo",
+        light=_make_light_theme(
+            background="#e9edf6",
+            toolbar_bg="#fafcff",
+            foreground="#1c2233",
+            muted_foreground="#5c6680",
+            border="#c8d1e4",
+            tab_divider="#d2daeb",
+            tab_separator="#c0cae0",
+            search_bg="#e8edf7",
+            search_hover_bg="#dde4f2",
+            search_focus_bg="#ffffff",
+            accent="#4f6ef7",
+        ),
+        dark=_make_dark_theme(
+            background="#12141b",
+            toolbar_bg="#1d212d",
+            foreground="#eef1fa",
+            muted_foreground="#8f98b3",
+            border="#2a3042",
+            tab_divider="#30364a",
+            tab_separator="#3a4259",
+            search_bg="#141720",
+            search_hover_bg="#191d28",
+            search_focus_bg="#0d0f15",
+            accent="#7894ff",
+        ),
+    ),
+)
+
+_THEME_PRESET_MAP: dict[str, ThemePreset] = {p.key: p for p in THEME_PRESETS}
+
+
+class ThemeStore(QObject):
+    changed = pyqtSignal(str)
+
+    def __init__(self, path: Path = THEME_PATH, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._path = path
+        self._preset_key = "default"
+        self._load()
+
+    def preset_key(self) -> str:
+        return self._preset_key
+
+    def current_preset(self) -> ThemePreset:
+        return _THEME_PRESET_MAP.get(self._preset_key, THEME_PRESETS[0])
+
+    def colors_for(self, dark: bool) -> ThemeColors:
+        preset = self.current_preset()
+        return preset.dark if dark else preset.light
+
+    def set_preset(self, key: str) -> None:
+        if key not in _THEME_PRESET_MAP or key == self._preset_key:
+            return
+        self._preset_key = key
+        self._save()
+        self.changed.emit(key)
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(raw, dict):
+            key = str(raw.get("preset", "default")).strip().lower()
+            if key == "dawn":
+                key = "ember"
+            if key in _THEME_PRESET_MAP:
+                self._preset_key = key
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._path.write_text(
+                json.dumps({"preset": self._preset_key}, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+
+_SHARED_THEME_STORE: ThemeStore | None = None
+
+
+def _get_theme_store() -> ThemeStore:
+    global _SHARED_THEME_STORE
+    if _SHARED_THEME_STORE is None:
+        _SHARED_THEME_STORE = ThemeStore(parent=QApplication.instance())
+    return _SHARED_THEME_STORE
+
+
+def _menu_stylesheet(theme: ThemeColors) -> str:
+    disabled = QColor(theme.muted_foreground)
+    disabled.setAlpha(135)
+    disabled_rgba = (
+        f"rgba({disabled.red()}, {disabled.green()}, {disabled.blue()}, {disabled.alpha()})"
+    )
+    return f"""
+    QMenu {{
+        background-color: {theme.toolbar_bg.name()};
+        color: {theme.foreground.name()};
+        border: 1px solid {theme.border.name()};
+        border-radius: 10px;
+        padding: 6px;
+        font-size: 12px;
+    }}
+    QMenu::item {{
+        background-color: transparent;
+        color: {theme.foreground.name()};
+        padding: 6px 20px 6px 12px;
+        border-radius: 6px;
+        margin: 1px 0px;
+    }}
+    QMenu::item:selected {{
+        background-color: {theme.accent.name()};
+        color: #ffffff;
+    }}
+    QMenu::item:disabled {{
+        color: {disabled_rgba};
+        background-color: transparent;
+    }}
+    QMenu::separator {{
+        height: 1px;
+        background: {theme.tab_divider.name()};
+        margin: 5px 8px;
+    }}
+    """
+
+
+def _style_context_menu(menu: QMenu, theme: ThemeColors, strip_icons: bool = False) -> None:
+    palette = menu.palette()
+    palette.setColor(QPalette.ColorRole.Window, theme.toolbar_bg)
+    palette.setColor(QPalette.ColorRole.WindowText, theme.foreground)
+    palette.setColor(QPalette.ColorRole.Base, theme.toolbar_bg)
+    palette.setColor(QPalette.ColorRole.Text, theme.foreground)
+    palette.setColor(QPalette.ColorRole.Button, theme.toolbar_bg)
+    palette.setColor(QPalette.ColorRole.ButtonText, theme.foreground)
+    palette.setColor(QPalette.ColorRole.Highlight, theme.accent)
+    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+    menu.setPalette(palette)
+    menu.setStyleSheet(_menu_stylesheet(theme))
+
+    if strip_icons:
+        for action in menu.actions():
+            action.setIcon(QIcon())
+            sub = action.menu()
+            if sub is not None:
+                _style_context_menu(sub, theme, strip_icons=True)
+
+
+class EmberWebEngineView(QWebEngineView):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._context_menu: QMenu | None = None
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+
+    def contextMenuEvent(self, event) -> None:
+        menu = self.createStandardContextMenu()
+        if menu is None:
+            return
+        _style_context_menu(menu, self._theme, strip_icons=True)
+        self._context_menu = menu
+
+        def _cleanup(m: QMenu = menu) -> None:
+            if self._context_menu is m:
+                self._context_menu = None
+            m.deleteLater()
+
+        menu.aboutToHide.connect(_cleanup)
+        menu.popup(event.globalPos())
+
+
+def is_system_dark_mode(app: QGuiApplication) -> bool:
+    scheme = app.styleHints().colorScheme()
+    if scheme == Qt.ColorScheme.Dark:
+        return True
+    if scheme == Qt.ColorScheme.Light:
+        return False
+    return app.palette().color(QPalette.ColorRole.Window).lightness() < 128
+
+
+class WindowControlButton(QAbstractButton):
+    def __init__(self, kind: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._kind = kind
+        self._hovered = False
+        self._theme = LIGHT_THEME
+
+        self.setFixedSize(28, 28)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self._update_tooltip()
+
+    def set_kind(self, kind: str) -> None:
+        if self._kind != kind:
+            self._kind = kind
+            self._update_tooltip()
+            self.update()
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def _update_tooltip(self) -> None:
+        tooltips = {
+            "minimize": "Minimize",
+            "maximize": "Maximize",
+            "restore": "Restore",
+            "close": "Close",
+        }
+        self.setToolTip(tooltips.get(self._kind, ""))
+
+    def sizeHint(self) -> QSize:
+        return QSize(28, 28)
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        bg: QColor | None = None
+        fg = self._theme.foreground
+        is_close = self._kind == "close"
+
+        if self.isDown():
+            bg = self._theme.close_pressed if is_close else self._theme.button_pressed
+            if is_close:
+                fg = self._theme.close_hover_fg
+        elif self._hovered:
+            bg = self._theme.close_hover if is_close else self._theme.button_hover
+            if is_close:
+                fg = self._theme.close_hover_fg
+
+        if bg is not None:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(bg)
+            painter.drawEllipse(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+
+        pen = QPen(fg, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+
+        if self._kind == "minimize":
+            painter.drawLine(QPointF(cx - 4.5, cy + 0.5), QPointF(cx + 4.5, cy + 0.5))
+        elif self._kind == "maximize":
+            painter.drawRoundedRect(QRectF(cx - 4.5, cy - 4.5, 9.0, 9.0), 1.2, 1.2)
+        elif self._kind == "restore":
+            front = QRectF(cx - 4.5, cy - 2.5, 7.0, 7.0)
+            painter.drawRoundedRect(front, 1.0, 1.0)
+
+            back = QPainterPath()
+            back.moveTo(cx - 2.5, cy - 2.5)
+            back.lineTo(cx - 2.5, cy - 4.5)
+            back.lineTo(cx + 4.5, cy - 4.5)
+            back.lineTo(cx + 4.5, cy + 2.5)
+            back.lineTo(cx + 2.5, cy + 2.5)
+            painter.drawPath(back)
+        elif self._kind == "close":
+            offset = 4.2
+            painter.drawLine(
+                QPointF(cx - offset, cy - offset),
+                QPointF(cx + offset, cy + offset),
+            )
+            painter.drawLine(
+                QPointF(cx + offset, cy - offset),
+                QPointF(cx - offset, cy + offset),
+            )
+
+
+class PillTooltip(QWidget):
+    """Themed, pill-shaped in-window tooltip overlay (Wayland-safe, crisp antialiased pill)."""
+
+    SHADOW_PAD = 6
+    PILL_HEIGHT = 28
+    H_PAD = 12
+    MAX_WIDTH = 240
+    SHOW_DELAY_MS = 320
+    CHAIN_GRACE_SEC = 0.25
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._text = ""
+        self._display_text = ""
+        self._target: QWidget | None = None
+        self._placement = "below"
+        self._last_hidden_at = 0.0
+
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setVisible(False)
+
+        self._font = QFont(self.font())
+        self._font.setPixelSize(12)
+        self._font.setWeight(QFont.Weight.Medium)
+
+        self._show_timer = QTimer(self)
+        self._show_timer.setSingleShot(True)
+        self._show_timer.setInterval(self.SHOW_DELAY_MS)
+        self._show_timer.timeout.connect(self._reveal_pending)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        if self.isVisible():
+            self.update()
+
+    def schedule_for(self, target: QWidget, text: str, placement: str = "below") -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            self.hide_for(target)
+            return
+        self._target = target
+        self._text = cleaned
+        self._placement = placement
+        if self.isVisible() or (time.monotonic() - self._last_hidden_at) <= self.CHAIN_GRACE_SEC:
+            self._show_timer.stop()
+            self._reveal_pending()
+        else:
+            self._show_timer.start()
+
+    def update_text_for(self, target: QWidget, text: str) -> None:
+        if self._target is not target:
+            return
+        cleaned = text.strip()
+        if not cleaned:
+            self.hide_for(target)
+            return
+        self._text = cleaned
+        if self.isVisible():
+            self._reveal_pending()
+
+    def hide_for(self, target: QWidget | None = None) -> None:
+        if target is not None and self._target is not target:
+            return
+        self._show_timer.stop()
+        self._target = None
+        if self.isVisible():
+            self.setVisible(False)
+            self._last_hidden_at = time.monotonic()
+
+    def _reveal_pending(self) -> None:
+        target = self._target
+        parent = self.parentWidget()
+        if target is None or parent is None or not self._text:
+            return
+        try:
+            if not target.isVisible() or not target.underMouse():
+                self._target = None
+                return
+            anchor = QRect(target.mapTo(parent, QPoint(0, 0)), target.size())
+        except RuntimeError:
+            self._target = None
+            return
+
+        fm = QFontMetrics(self._font)
+        max_text_w = self.MAX_WIDTH - self.H_PAD * 2
+        self._display_text = fm.elidedText(self._text, Qt.TextElideMode.ElideRight, max_text_w)
+        text_w = fm.horizontalAdvance(self._display_text)
+        pill_w = max(self.PILL_HEIGHT, text_w + self.H_PAD * 2)
+        pill_h = self.PILL_HEIGHT
+        pad = self.SHADOW_PAD
+
+        margin = 10
+        if self._placement == "right":
+            pill_x = anchor.right() + 10
+            pill_y = anchor.center().y() - pill_h // 2
+        else:
+            pill_x = anchor.center().x() - pill_w // 2
+            pill_y = anchor.bottom() + 6
+
+        max_x = max(margin, parent.width() - pill_w - margin)
+        max_y = max(margin, parent.height() - pill_h - margin)
+        pill_x = max(margin, min(pill_x, max_x))
+        pill_y = max(margin, min(pill_y, max_y))
+
+        self.setGeometry(pill_x - pad, pill_y - pad, pill_w + pad * 2, pill_h + pad * 2)
+        self.raise_()
+        self.setVisible(True)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        if not self._display_text:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        pad = float(self.SHADOW_PAD)
+        pill_rect = QRectF(
+            pad + 0.5,
+            pad + 0.5,
+            self.width() - pad * 2.0 - 1.0,
+            self.height() - pad * 2.0 - 1.0,
+        )
+        radius = pill_rect.height() / 2.0
+
+        is_dark = self._theme.background.lightness() < 128
+        shadow_outer = QColor(0, 0, 0, 56 if is_dark else 22)
+        shadow_inner = QColor(0, 0, 0, 82 if is_dark else 34)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(shadow_outer)
+        painter.drawRoundedRect(pill_rect.adjusted(-1.0, 1.0, 1.0, 3.0), radius + 1.0, radius + 1.0)
+        painter.setBrush(shadow_inner)
+        painter.drawRoundedRect(pill_rect.adjusted(0.0, 0.5, 0.0, 1.5), radius, radius)
+
+        painter.setBrush(self._theme.toolbar_bg)
+        painter.setPen(QPen(self._theme.border, 1.0))
+        painter.drawRoundedRect(pill_rect, radius, radius)
+
+        painter.setFont(self._font)
+        painter.setPen(self._theme.foreground)
+        painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, self._display_text)
+
+
+def _show_pill_tooltip(widget: QWidget, text: str, placement: str = "below") -> None:
+    win = widget.window()
+    tooltip = getattr(win, "_pill_tooltip", None)
+    if isinstance(tooltip, PillTooltip):
+        tooltip.schedule_for(widget, text, placement)
+
+
+def _update_pill_tooltip(widget: QWidget, text: str) -> None:
+    win = widget.window()
+    tooltip = getattr(win, "_pill_tooltip", None)
+    if isinstance(tooltip, PillTooltip):
+        tooltip.update_text_for(widget, text)
+
+
+def _hide_pill_tooltip(widget: QWidget | None = None, owner: QWidget | None = None) -> None:
+    ref = widget or owner
+    if ref is None:
+        return
+    win = ref.window()
+    tooltip = getattr(win, "_pill_tooltip", None)
+    if isinstance(tooltip, PillTooltip):
+        tooltip.hide_for(widget)
+
+
+class ToolbarIconButton(QAbstractButton):
+    TOOLTIPS = {
+        "sidebar_left": "Shortcuts sidebar",
+        "back": "Back",
+        "forward": "Forward",
+        "refresh": "Refresh",
+        "home": "Home",
+        "favourites": "Favourites",
+        "downloads": "Downloads",
+        "history": "History",
+        "menu": "Menu",
+    }
+
+    def __init__(self, kind: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._kind = kind
+        self._hovered = False
+        self._active = False
+        self._theme = LIGHT_THEME
+        self._tooltip_text = self.TOOLTIPS.get(kind, "")
+
+        self.setFixedSize(32, 32)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_active(self, active: bool) -> None:
+        if self._active != active:
+            self._active = active
+            self.update()
+
+    def sizeHint(self) -> QSize:
+        return QSize(32, 32)
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        if self.isEnabled():
+            _show_pill_tooltip(self, self._tooltip_text, "below")
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        _hide_pill_tooltip(self)
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        _hide_pill_tooltip(self)
+        super().mousePressEvent(event)
+
+    def hideEvent(self, event) -> None:
+        _hide_pill_tooltip(self)
+        super().hideEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        bg: QColor | None = None
+        if self.isEnabled():
+            if self.isDown():
+                bg = self._theme.button_pressed
+            elif self._hovered or self._active:
+                bg = self._theme.button_hover
+
+        if bg is not None:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(bg)
+            painter.drawEllipse(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+
+        if not self.isEnabled():
+            fg = self._theme.muted_foreground
+        elif self._active:
+            fg = self._theme.accent
+        else:
+            fg = self._theme.foreground
+        pen = QPen(fg, 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+
+        if self._kind == "sidebar_left":
+            outer = QRectF(cx - 6.0, cy - 4.8, 12.0, 9.6)
+            if self._active:
+                fill_color = QColor(fg)
+                fill_color.setAlpha(45)
+                painter.setBrush(fill_color)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(QRectF(cx - 6.0, cy - 4.8, 4.2, 9.6), 1.6, 1.6)
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(outer, 2.0, 2.0)
+            painter.drawLine(QPointF(cx - 1.8, cy - 4.8), QPointF(cx - 1.8, cy + 4.8))
+
+        elif self._kind == "back":
+            painter.drawLine(QPointF(cx + 5.2, cy), QPointF(cx - 5.2, cy))
+            path = QPainterPath()
+            path.moveTo(cx - 0.8, cy - 4.4)
+            path.lineTo(cx - 5.2, cy)
+            path.lineTo(cx - 0.8, cy + 4.4)
+            painter.drawPath(path)
+
+        elif self._kind == "forward":
+            painter.drawLine(QPointF(cx - 5.2, cy), QPointF(cx + 5.2, cy))
+            path = QPainterPath()
+            path.moveTo(cx + 0.8, cy - 4.4)
+            path.lineTo(cx + 5.2, cy)
+            path.lineTo(cx + 0.8, cy + 4.4)
+            painter.drawPath(path)
+
+        elif self._kind == "refresh":
+            r = 5.2
+            painter.drawArc(QRectF(cx - r, cy - r, r * 2.0, r * 2.0), 45 * 16, 295 * 16)
+            tx = cx + r * math.cos(math.radians(45))
+            ty = cy - r * math.sin(math.radians(45))
+            arrow = QPainterPath()
+            arrow.moveTo(tx, ty - 3.0)
+            arrow.lineTo(tx, ty)
+            arrow.lineTo(tx - 3.0, ty)
+            painter.drawPath(arrow)
+
+        elif self._kind == "home":
+            roof = QPainterPath()
+            roof.moveTo(cx - 6.0, cy - 0.6)
+            roof.lineTo(cx, cy - 5.8)
+            roof.lineTo(cx + 6.0, cy - 0.6)
+            painter.drawPath(roof)
+
+            body = QPainterPath()
+            body.moveTo(cx - 4.4, cy - 1.5)
+            body.lineTo(cx - 4.4, cy + 5.3)
+            body.lineTo(cx - 1.5, cy + 5.3)
+            body.lineTo(cx - 1.5, cy + 1.8)
+            body.lineTo(cx + 1.5, cy + 1.8)
+            body.lineTo(cx + 1.5, cy + 5.3)
+            body.lineTo(cx + 4.4, cy + 5.3)
+            body.lineTo(cx + 4.4, cy - 1.5)
+            painter.drawPath(body)
+
+        elif self._kind == "favourites":
+            outer_r = 6.2
+            inner_r = 2.7
+            star = QPainterPath()
+            for i in range(10):
+                angle = math.radians(-90 + i * 36)
+                radius = outer_r if i % 2 == 0 else inner_r
+                px = cx + radius * math.cos(angle)
+                py = cy + radius * math.sin(angle)
+                if i == 0:
+                    star.moveTo(px, py)
+                else:
+                    star.lineTo(px, py)
+            star.closeSubpath()
+            painter.drawPath(star)
+
+        elif self._kind == "downloads":
+            painter.drawLine(QPointF(cx, cy - 5.4), QPointF(cx, cy + 2.0))
+            head = QPainterPath()
+            head.moveTo(cx - 3.2, cy - 1.1)
+            head.lineTo(cx, cy + 2.0)
+            head.lineTo(cx + 3.2, cy - 1.1)
+            painter.drawPath(head)
+
+            tray = QPainterPath()
+            tray.moveTo(cx - 5.4, cy + 2.8)
+            tray.lineTo(cx - 5.4, cy + 5.2)
+            tray.lineTo(cx + 5.4, cy + 5.2)
+            tray.lineTo(cx + 5.4, cy + 2.8)
+            painter.drawPath(tray)
+
+        elif self._kind == "history":
+            r = 5.4
+            painter.drawArc(QRectF(cx - r, cy - r, r * 2.0, r * 2.0), 135 * 16, -295 * 16)
+            tx = cx + r * math.cos(math.radians(135))
+            ty = cy - r * math.sin(math.radians(135))
+            arrow = QPainterPath()
+            arrow.moveTo(tx + 2.8, ty)
+            arrow.lineTo(tx, ty)
+            arrow.lineTo(tx, ty - 2.8)
+            painter.drawPath(arrow)
+
+            hands = QPainterPath()
+            hands.moveTo(cx, cy - 2.8)
+            hands.lineTo(cx, cy)
+            hands.lineTo(cx + 2.4, cy + 1.4)
+            painter.drawPath(hands)
+
+        elif self._kind == "menu":
+            for dy in (-4.0, 0.0, 4.0):
+                painter.drawLine(QPointF(cx - 5.2, cy + dy), QPointF(cx + 5.2, cy + dy))
+
+
+class SearchIcon(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._color = LIGHT_THEME.muted_foreground
+        self.setFixedSize(16, 16)
+        self.setMouseTracking(True)
+
+    def set_color(self, color: QColor) -> None:
+        self._color = color
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        pen = QPen(self._color, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        cx = self.width() / 2.0 - 1.2
+        cy = self.height() / 2.0 - 1.2
+        r = 4.3
+        painter.drawEllipse(QPointF(cx, cy), r, r)
+        painter.drawLine(QPointF(cx + 3.1, cy + 3.1), QPointF(cx + 6.4, cy + 6.4))
+
+
+class SearchFavouriteButton(QAbstractButton):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._hovered = False
+        self._favourited = False
+
+        self.setFixedSize(26, 26)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._update_tooltip()
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_favourited(self, favourited: bool) -> None:
+        if self._favourited != favourited:
+            self._favourited = favourited
+            self._update_tooltip()
+            self.update()
+
+    def _update_tooltip(self) -> None:
+        self._tooltip_text = "Remove from favourites" if self._favourited else "Add to favourites"
+        if self._hovered:
+            _update_pill_tooltip(self, self._tooltip_text)
+
+    def sizeHint(self) -> QSize:
+        return QSize(26, 26)
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        _show_pill_tooltip(self, self._tooltip_text, "below")
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        _hide_pill_tooltip(self)
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        _hide_pill_tooltip(self)
+        super().mousePressEvent(event)
+
+    def hideEvent(self, event) -> None:
+        _hide_pill_tooltip(self)
+        super().hideEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        bg: QColor | None = None
+        if self.isDown():
+            bg = self._theme.button_pressed
+        elif self._hovered:
+            bg = self._theme.button_hover
+
+        if bg is not None:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(bg)
+            painter.drawEllipse(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+
+        star = _star_path(self.width() / 2.0, self.height() / 2.0, 5.8, 2.5)
+        if self._favourited:
+            painter.setPen(QPen(self._theme.accent, 1.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(self._theme.accent)
+        else:
+            fg = self._theme.foreground if self._hovered else self._theme.muted_foreground
+            painter.setPen(QPen(fg, 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(star)
+
+
+class SearchBar(QWidget):
+    favourite_toggled = pyqtSignal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._hovered = False
+        self._focused = False
+
+        self.setFixedHeight(34)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.IBeamCursor)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 0, 6, 0)
+        layout.setSpacing(8)
+
+        self.icon = SearchIcon(self)
+        self.line_edit = QLineEdit(self)
+        self.line_edit.setFrame(False)
+        self.line_edit.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.line_edit.setPlaceholderText("Search or enter address")
+        self.line_edit.setMouseTracking(True)
+        self.line_edit.installEventFilter(self)
+
+        self.favourite_button = SearchFavouriteButton(self)
+        self.favourite_button.setVisible(False)
+        self.favourite_button.clicked.connect(self.favourite_toggled.emit)
+
+        layout.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.line_edit, 1)
+        layout.addWidget(self.favourite_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.set_theme(self._theme)
+
+    def set_favourited(self, favourited: bool) -> None:
+        self.favourite_button.set_favourited(favourited)
+
+    def set_engine_name(self, name: str) -> None:
+        self.line_edit.setPlaceholderText(f"Search {name} or enter address")
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self._sync_icon_color()
+        self.favourite_button.set_theme(theme)
+
+        palette = self.line_edit.palette()
+        palette.setColor(QPalette.ColorRole.Text, theme.foreground)
+        palette.setColor(QPalette.ColorRole.PlaceholderText, theme.muted_foreground)
+        palette.setColor(QPalette.ColorRole.Highlight, theme.accent)
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+        self.line_edit.setPalette(palette)
+        self.line_edit.setStyleSheet(
+            f"""
+            QLineEdit {{
+                background: transparent;
+                border: none;
+                color: {theme.foreground.name()};
+                selection-background-color: {theme.accent.name()};
+                selection-color: #ffffff;
+                font-size: 13px;
+            }}
+            """
+        )
+        self.update()
+
+    def _sync_icon_color(self) -> None:
+        self.icon.set_color(
+            self._theme.foreground if self._focused else self._theme.muted_foreground
+        )
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.favourite_button.setVisible(True)
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.favourite_button.setVisible(False)
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.line_edit.setFocus(Qt.FocusReason.MouseFocusReason)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self.line_edit:
+            if event.type() == QEvent.Type.FocusIn:
+                self._focused = True
+                self._sync_icon_color()
+                self.update()
+            elif event.type() == QEvent.Type.FocusOut:
+                self._focused = False
+                self._sync_icon_color()
+                self.update()
+            elif event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+                if event.key() == Qt.Key.Key_Escape:
+                    self.line_edit.clearFocus()
+                    self.window().setFocus()
+                    return True
+        return super().eventFilter(watched, event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self._focused:
+            bg = self._theme.search_focus_bg
+            pen = QPen(self._theme.accent, 1.5)
+            inset = 1.0
+        elif self._hovered:
+            bg = self._theme.search_hover_bg
+            pen = QPen(self._theme.search_border, 1.0)
+            inset = 0.5
+        else:
+            bg = self._theme.search_bg
+            pen = QPen(self._theme.search_border, 1.0)
+            inset = 0.5
+
+        rect = QRectF(inset, inset, self.width() - inset * 2.0, self.height() - inset * 2.0)
+        radius = rect.height() / 2.0
+        painter.setPen(pen)
+        painter.setBrush(bg)
+        painter.drawRoundedRect(rect, radius, radius)
+
+
+class TopBar(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self.setFixedHeight(40)
+        self.setMouseTracking(True)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 6, 10, 0)
+        layout.setSpacing(12)
+
+        left_layout = QHBoxLayout()
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(2)
+
+        self.sidebar_button = ToolbarIconButton("sidebar_left", self)
+        self.back_button = ToolbarIconButton("back", self)
+        self.forward_button = ToolbarIconButton("forward", self)
+        self.refresh_button = ToolbarIconButton("refresh", self)
+        self.home_button = ToolbarIconButton("home", self)
+
+        for button in (
+            self.sidebar_button,
+            self.back_button,
+            self.forward_button,
+            self.refresh_button,
+            self.home_button,
+        ):
+            left_layout.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.search_bar = SearchBar(self)
+
+        right_layout = QHBoxLayout()
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(2)
+
+        self.favourites_button = ToolbarIconButton("favourites", self)
+        self.downloads_button = ToolbarIconButton("downloads", self)
+        self.history_button = ToolbarIconButton("history", self)
+        self.menu_button = ToolbarIconButton("menu", self)
+
+        for button in (
+            self.favourites_button,
+            self.downloads_button,
+            self.history_button,
+            self.menu_button,
+        ):
+            right_layout.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        layout.addLayout(left_layout)
+        layout.addWidget(self.search_bar, 1, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(right_layout)
+
+        self._buttons = (
+            self.sidebar_button,
+            self.back_button,
+            self.forward_button,
+            self.refresh_button,
+            self.home_button,
+            self.favourites_button,
+            self.downloads_button,
+            self.history_button,
+            self.menu_button,
+        )
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        for button in self._buttons:
+            button.set_theme(theme)
+        self.search_bar.set_theme(theme)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._theme.toolbar_bg)
+        painter.drawRect(self.rect())
+
+
+class WindowSurface(QWidget):
+    def __init__(self, corner_radius: int = 15, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._corner_radius = corner_radius
+        self._theme = LIGHT_THEME
+        self._maximized_or_full = False
+        self.setMouseTracking(True)
+
+    def set_appearance(self, theme: ThemeColors, maximized_or_full: bool) -> None:
+        self._theme = theme
+        self._maximized_or_full = maximized_or_full
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self._maximized_or_full:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.background)
+            painter.drawRect(self.rect())
+            return
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        radius = float(self._corner_radius)
+        painter.setPen(QPen(self._theme.border, 1.0))
+        painter.setBrush(self._theme.background)
+        painter.drawRoundedRect(rect, radius, radius)
+
+
+@dataclass
+class BrowserTab:
+    title: str = "New tab"
+    icon: QIcon | None = None
+
+
+class TitleBar(QWidget):
+    TAB_TOP = 8.0
+    TAB_TOP_RADIUS = 10.0
+    TAB_BOTTOM_RADIUS = 10.0
+    TAB_START_X = 14.0
+    MAX_TAB_WIDTH = 220.0
+    MIN_TAB_WIDTH = 72.0
+    NEW_TAB_BUTTON_SIZE = 28.0
+    NEW_TAB_GAP = 10.0
+    DRAG_RESERVE = 48.0
+    CONTROLS_RESERVE = 116.0
+
+    tab_added = pyqtSignal(int)
+    tab_closed = pyqtSignal(int)
+    active_tab_changed = pyqtSignal(int)
+    last_tab_closed = pyqtSignal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._drag_origin: QPoint | None = None
+        self._dragging = False
+
+        self._tabs: list[BrowserTab] = []
+        self._active_index = -1
+        self._hovered_tab: int | None = None
+        self._hovered_close: int | None = None
+        self._pressed_close: int | None = None
+        self._hovered_new_tab = False
+        self._pressed_new_tab = False
+
+        self.setFixedHeight(44)
+        self.setMouseTracking(True)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 0, 10, 0)
+        layout.setSpacing(6)
+        layout.addStretch(1)
+
+        self.minimize_button = WindowControlButton("minimize", self)
+        self.maximize_button = WindowControlButton("maximize", self)
+        self.close_button = WindowControlButton("close", self)
+
+        layout.addWidget(self.minimize_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.maximize_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.minimize_button.set_theme(theme)
+        self.maximize_button.set_theme(theme)
+        self.close_button.set_theme(theme)
+        self.update()
+
+    def set_maximized(self, maximized: bool) -> None:
+        self.maximize_button.set_kind("restore" if maximized else "maximize")
+
+    def add_tab(self, title: str = "New tab", activate: bool = True) -> int:
+        self._tabs.append(BrowserTab(title))
+        index = len(self._tabs) - 1
+        self.tab_added.emit(index)
+        if activate:
+            self._active_index = index
+            self.active_tab_changed.emit(index)
+        self.update()
+        return index
+
+    def set_tab_title(self, index: int, title: str) -> None:
+        if 0 <= index < len(self._tabs):
+            cleaned = title.strip() or "New tab"
+            if self._tabs[index].title != cleaned:
+                self._tabs[index].title = cleaned
+                self.update()
+
+    def set_tab_icon(self, index: int, icon: QIcon) -> None:
+        if 0 <= index < len(self._tabs):
+            self._tabs[index].icon = icon if not icon.isNull() else None
+            self.update()
+
+    def close_tab(self, index: int) -> None:
+        if not (0 <= index < len(self._tabs)):
+            return
+        if len(self._tabs) == 1:
+            self.last_tab_closed.emit()
+            return
+
+        self._tabs.pop(index)
+        if self._active_index >= len(self._tabs):
+            self._active_index = len(self._tabs) - 1
+        elif index < self._active_index:
+            self._active_index -= 1
+
+        self._hovered_tab = None
+        self._hovered_close = None
+        self._pressed_close = None
+        self.tab_closed.emit(index)
+        self.active_tab_changed.emit(self._active_index)
+        self.update()
+
+    def _compute_layout(self) -> tuple[list[QRectF], QRectF]:
+        count = max(1, len(self._tabs))
+        available = max(
+            self.MIN_TAB_WIDTH,
+            float(self.width())
+            - self.TAB_START_X
+            - self.CONTROLS_RESERVE
+            - self.DRAG_RESERVE
+            - self.NEW_TAB_GAP
+            - self.NEW_TAB_BUTTON_SIZE,
+        )
+        tab_w = min(self.MAX_TAB_WIDTH, available / count)
+        tab_w = max(44.0, tab_w)
+
+        tab_h = float(self.height()) - self.TAB_TOP
+        tab_rects: list[QRectF] = []
+        x = self.TAB_START_X
+        for _ in range(len(self._tabs)):
+            tab_rects.append(QRectF(x, self.TAB_TOP, tab_w, tab_h))
+            x += tab_w
+
+        max_btn_x = float(self.width()) - self.CONTROLS_RESERVE - self.NEW_TAB_BUTTON_SIZE
+        btn_x = min(x + self.NEW_TAB_GAP, max_btn_x)
+        btn_y = self.TAB_TOP + (tab_h - self.NEW_TAB_BUTTON_SIZE) / 2.0
+        new_tab_rect = QRectF(btn_x, btn_y, self.NEW_TAB_BUTTON_SIZE, self.NEW_TAB_BUTTON_SIZE)
+        return tab_rects, new_tab_rect
+
+    @staticmethod
+    def _close_rect_for_tab(tab_rect: QRectF) -> QRectF:
+        size = 18.0
+        x = tab_rect.right() - size - 8.0
+        y = tab_rect.top() + (tab_rect.height() - size) / 2.0
+        return QRectF(x, y, size, size)
+
+    def _show_close_button(self, index: int, tab_rect: QRectF) -> bool:
+        if index == self._active_index:
+            return True
+        if index == self._hovered_tab:
+            return True
+        return tab_rect.width() >= 130.0
+
+    def _build_active_tab_paths(self, tab_rect: QRectF) -> tuple[QPainterPath, QPainterPath]:
+        h = float(self.height())
+        w = float(self.width())
+        y_div = h - 0.5
+        y_top = round(tab_rect.top()) + 0.5
+        x1 = round(tab_rect.left()) + 0.5
+        x2 = round(tab_rect.right()) - 0.5
+
+        r_top = min(self.TAB_TOP_RADIUS, (x2 - x1) / 2.0, (y_div - y_top) / 2.0)
+        r_bot = min(self.TAB_BOTTOM_RADIUS, max(0.0, x1), (y_div - y_top) - r_top)
+
+        bl_rect = QRectF(x1 - 2.0 * r_bot, y_div - 2.0 * r_bot, 2.0 * r_bot, 2.0 * r_bot)
+        tl_rect = QRectF(x1, y_top, 2.0 * r_top, 2.0 * r_top)
+        tr_rect = QRectF(x2 - 2.0 * r_top, y_top, 2.0 * r_top, 2.0 * r_top)
+        br_rect = QRectF(x2, y_div - 2.0 * r_bot, 2.0 * r_bot, 2.0 * r_bot)
+
+        # Fill path extends 0.5px to the bottom edge so active tab merges seamlessly into TopBar
+        fill = QPainterPath()
+        fill.moveTo(x1 - r_bot, h)
+        fill.lineTo(x1 - r_bot, y_div)
+        fill.arcTo(bl_rect, 270.0, 90.0)
+        fill.lineTo(x1, y_top + r_top)
+        fill.arcTo(tl_rect, 180.0, -90.0)
+        fill.lineTo(x2 - r_top, y_top)
+        fill.arcTo(tr_rect, 90.0, -90.0)
+        fill.lineTo(x2, y_div - r_bot)
+        fill.arcTo(br_rect, 180.0, 90.0)
+        fill.lineTo(x2 + r_bot, h)
+        fill.closeSubpath()
+
+        # Continuous divider + active tab outline matching the exact bottom fillets
+        divider = QPainterPath()
+        divider.moveTo(0.0, y_div)
+        divider.lineTo(x1 - r_bot, y_div)
+        divider.arcTo(bl_rect, 270.0, 90.0)
+        divider.lineTo(x1, y_top + r_top)
+        divider.arcTo(tl_rect, 180.0, -90.0)
+        divider.lineTo(x2 - r_top, y_top)
+        divider.arcTo(tr_rect, 90.0, -90.0)
+        divider.lineTo(x2, y_div - r_bot)
+        divider.arcTo(br_rect, 180.0, 90.0)
+        divider.lineTo(w, y_div)
+
+        return fill, divider
+
+    def _draw_tab_icon(self, painter: QPainter, center: QPointF, color: QColor) -> None:
+        r = 6.0
+        pen = QPen(color, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(center, r, r)
+        painter.drawEllipse(center, r * 0.48, r)
+        painter.drawLine(QPointF(center.x() - r + 0.6, center.y()), QPointF(center.x() + r - 0.6, center.y()))
+
+    def _draw_tab_content(self, painter: QPainter, index: int, tab_rect: QRectF) -> None:
+        is_active = index == self._active_index
+        show_close = self._show_close_button(index, tab_rect)
+        close_rect = self._close_rect_for_tab(tab_rect)
+
+        fg = self._theme.foreground if is_active else self._theme.muted_foreground
+        icon_center = QPointF(tab_rect.left() + 18.0, tab_rect.center().y())
+        tab_icon = self._tabs[index].icon
+        if tab_icon is not None and not tab_icon.isNull():
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            icon_rect = QRect(
+                int(round(icon_center.x() - 8.0)),
+                int(round(icon_center.y() - 8.0)),
+                16,
+                16,
+            )
+            tab_icon.paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter)
+            painter.restore()
+        else:
+            self._draw_tab_icon(painter, icon_center, fg)
+
+        text_left = tab_rect.left() + 31.0
+        text_right = (close_rect.left() - 6.0) if show_close else (tab_rect.right() - 10.0)
+        if text_right > text_left + 8.0:
+            font = QFont(self.font())
+            font.setPixelSize(12)
+            painter.setFont(font)
+            metrics = QFontMetrics(font)
+            elided = metrics.elidedText(
+                self._tabs[index].title,
+                Qt.TextElideMode.ElideRight,
+                int(text_right - text_left),
+            )
+            painter.setPen(fg)
+            text_rect = QRectF(text_left, tab_rect.top(), text_right - text_left, tab_rect.height())
+            painter.drawText(
+                text_rect,
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                elided,
+            )
+
+        if show_close:
+            bg: QColor | None = None
+            if self._pressed_close == index:
+                bg = self._theme.button_pressed
+            elif self._hovered_close == index:
+                bg = self._theme.button_hover
+            if bg is not None:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(bg)
+                painter.drawEllipse(close_rect)
+
+            close_fg = self._theme.foreground if (is_active or self._hovered_close == index) else self._theme.muted_foreground
+            pen = QPen(close_fg, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            cx = close_rect.center().x()
+            cy = close_rect.center().y()
+            d = 3.3
+            painter.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
+            painter.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        tab_rects, new_tab_rect = self._compute_layout()
+
+        # Draw inactive tabs (hover background + vertical separators + contents)
+        for i, rect in enumerate(tab_rects):
+            if i == self._active_index:
+                continue
+
+            if i == self._hovered_tab:
+                hover_rect = QRectF(rect.left() + 3.0, rect.top() + 2.0, rect.width() - 6.0, rect.height() - 6.0)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self._theme.tab_hover_bg)
+                painter.drawRoundedRect(hover_rect, 8.0, 8.0)
+
+            self._draw_tab_content(painter, i, rect)
+
+            # Separator between adjacent inactive, non-hovered tabs
+            if (
+                i + 1 < len(tab_rects)
+                and i + 1 != self._active_index
+                and i != self._hovered_tab
+                and (i + 1) != self._hovered_tab
+            ):
+                sx = round(rect.right()) + 0.5
+                painter.setPen(QPen(self._theme.tab_separator, 1.0))
+                painter.drawLine(QPointF(sx, rect.top() + 10.0), QPointF(sx, rect.bottom() - 10.0))
+
+        # Draw active tab fill + full-width bottom divider line with matching concave fillets
+        if 0 <= self._active_index < len(tab_rects):
+            active_rect = tab_rects[self._active_index]
+            fill_path, divider_path = self._build_active_tab_paths(active_rect)
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.toolbar_bg)
+            painter.drawPath(fill_path)
+
+            painter.setPen(QPen(self._theme.tab_divider, 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(divider_path)
+
+            self._draw_tab_content(painter, self._active_index, active_rect)
+        else:
+            y_div = self.height() - 0.5
+            painter.setPen(QPen(self._theme.tab_divider, 1.0))
+            painter.drawLine(QPointF(0.0, y_div), QPointF(float(self.width()), y_div))
+
+        # Draw '+' new tab button
+        new_bg: QColor | None = None
+        if self._pressed_new_tab:
+            new_bg = self._theme.button_pressed
+        elif self._hovered_new_tab:
+            new_bg = self._theme.button_hover
+        if new_bg is not None:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(new_bg)
+            painter.drawEllipse(new_tab_rect)
+
+        plus_pen = QPen(self._theme.foreground, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        painter.setPen(plus_pen)
+        pcx = new_tab_rect.center().x()
+        pcy = new_tab_rect.center().y()
+        painter.drawLine(QPointF(pcx - 4.5, pcy), QPointF(pcx + 4.5, pcy))
+        painter.drawLine(QPointF(pcx, pcy - 4.5), QPointF(pcx, pcy + 4.5))
+
+    def _hit_test(self, pos: QPointF) -> tuple[str, int | None]:
+        tab_rects, new_tab_rect = self._compute_layout()
+        if new_tab_rect.contains(pos):
+            return ("new_tab", None)
+        for i, rect in enumerate(tab_rects):
+            if rect.contains(pos):
+                if self._show_close_button(i, rect) and self._close_rect_for_tab(rect).contains(pos):
+                    return ("close", i)
+                return ("tab", i)
+        return ("empty", None)
+
+    def _update_hover(self, pos: QPointF) -> None:
+        kind, idx = self._hit_test(pos)
+        new_hovered_tab = idx if kind in ("tab", "close") else None
+        new_hovered_close = idx if kind == "close" else None
+        new_hovered_new_tab = kind == "new_tab"
+
+        if (
+            new_hovered_tab != self._hovered_tab
+            or new_hovered_close != self._hovered_close
+            or new_hovered_new_tab != self._hovered_new_tab
+        ):
+            self._hovered_tab = new_hovered_tab
+            self._hovered_close = new_hovered_close
+            self._hovered_new_tab = new_hovered_new_tab
+            self.update()
+
+    def leaveEvent(self, event: QEvent) -> None:
+        if self._hovered_tab is not None or self._hovered_close is not None or self._hovered_new_tab:
+            self._hovered_tab = None
+            self._hovered_close = None
+            self._hovered_new_tab = False
+            self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        pos = event.position()
+        kind, idx = self._hit_test(pos)
+
+        if event.button() == Qt.MouseButton.MiddleButton and kind in ("tab", "close") and idx is not None:
+            self.close_tab(idx)
+            event.accept()
+            return
+
+        if event.button() == Qt.MouseButton.LeftButton:
+            if kind == "new_tab":
+                self._pressed_new_tab = True
+                self.update()
+                event.accept()
+                return
+            if kind == "close" and idx is not None:
+                self._pressed_close = idx
+                self.update()
+                event.accept()
+                return
+            if kind == "tab" and idx is not None:
+                if idx != self._active_index:
+                    self._active_index = idx
+                    self.active_tab_changed.emit(idx)
+                    self.update()
+                event.accept()
+                return
+
+            self._drag_origin = event.position().toPoint()
+            self._dragging = False
+            event.accept()
+            return
+
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        self._update_hover(event.position())
+        if (
+            self._drag_origin is not None
+            and not self._dragging
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+        ):
+            delta = event.position().toPoint() - self._drag_origin
+            if delta.manhattanLength() >= QApplication.startDragDistance():
+                self._dragging = True
+                self._drag_origin = None
+                handle = self.window().windowHandle()
+                if handle is not None:
+                    handle.startSystemMove()
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            kind, idx = self._hit_test(event.position())
+            if self._pressed_new_tab:
+                self._pressed_new_tab = False
+                if kind == "new_tab":
+                    self.add_tab()
+                else:
+                    self.update()
+                event.accept()
+                return
+            if self._pressed_close is not None:
+                target = self._pressed_close
+                self._pressed_close = None
+                if kind == "close" and idx == target:
+                    self.close_tab(target)
+                else:
+                    self.update()
+                event.accept()
+                return
+
+        self._drag_origin = None
+        self._dragging = False
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            kind, _ = self._hit_test(event.position())
+            if kind != "empty":
+                event.accept()
+                return
+            self._drag_origin = None
+            self._dragging = False
+            win = self.window()
+            if win.isMaximized():
+                win.showNormal()
+            else:
+                win.showMaximized()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+class RoundedContentArea(QWidget):
+    def __init__(self, corner_radius: int = 14, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._corner_radius = corner_radius
+        self._theme = LIGHT_THEME
+        self._rounded = True
+        self.setMouseTracking(True)
+
+    def set_appearance(self, theme: ThemeColors, rounded: bool) -> None:
+        self._theme = theme
+        self._rounded = rounded
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._theme.toolbar_bg)
+
+        if not self._rounded:
+            painter.drawRect(self.rect())
+            return
+
+        w = float(self.width())
+        h = float(self.height())
+        r = min(float(self._corner_radius), w / 2.0, h / 2.0)
+
+        path = QPainterPath()
+        path.moveTo(0.0, 0.0)
+        path.lineTo(w, 0.0)
+        path.lineTo(w, h - r)
+        path.arcTo(QRectF(w - 2.0 * r, h - 2.0 * r, 2.0 * r, 2.0 * r), 0.0, -90.0)
+        path.lineTo(r, h)
+        path.arcTo(QRectF(0.0, h - 2.0 * r, 2.0 * r, 2.0 * r), 270.0, -90.0)
+        path.closeSubpath()
+        painter.drawPath(path)
+
+
+class WebViewContainer(QWidget):
+    def __init__(self, corner_radius: int = 10, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._corner_radius = corner_radius
+        self._theme = LIGHT_THEME
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(0)
+
+        self.web_stack = QStackedWidget(self)
+        self.web_stack.installEventFilter(self)
+        layout.addWidget(self.web_stack)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self.web_stack and event.type() == QEvent.Type.Resize:
+            self._apply_stack_mask()
+        return super().eventFilter(watched, event)
+
+    def _apply_stack_mask(self) -> None:
+        rect = self.web_stack.rect()
+        if rect.width() <= 0 or rect.height() <= 0:
+            self.web_stack.clearMask()
+            return
+
+        w = float(rect.width())
+        h = float(rect.height())
+        r = min(float(max(0, self._corner_radius - 1)), w / 2.0, h / 2.0)
+
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0.0, 0.0, w, h), r, r)
+        self.web_stack.setMask(QRegion(path.toFillPolygon().toPolygon()))
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        radius = float(self._corner_radius)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.background)
+        painter.drawRoundedRect(rect, radius, radius)
+
+
+class SidebarCloseButton(QAbstractButton):
+    def __init__(self, tooltip: str = "Close", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._hovered = False
+        self.setFixedSize(26, 26)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setToolTip(tooltip)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def sizeHint(self) -> QSize:
+        return QSize(26, 26)
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        bg: QColor | None = None
+        if self.isDown():
+            bg = self._theme.button_pressed
+        elif self._hovered:
+            bg = self._theme.button_hover
+        if bg is not None:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(bg)
+            painter.drawEllipse(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+
+        pen = QPen(self._theme.foreground, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        d = 4.0
+        painter.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
+        painter.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
+
+
+class FavouriteRowWidget(QWidget):
+    open_requested = pyqtSignal(str)
+    remove_requested = pyqtSignal(str)
+
+    def __init__(self, item: FavouriteItem, theme: ThemeColors, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._item = item
+        self._icon = _base64_to_icon(item.icon_data)
+        self._theme = theme
+        self._hovered = False
+        self._hovered_remove = False
+        self._pressed = False
+        self._pressed_remove = False
+
+        self.setFixedHeight(48)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(item.url)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def _remove_rect(self) -> QRectF:
+        size = 22.0
+        return QRectF(self.width() - size - 6.0, (self.height() - size) / 2.0, size, size)
+
+    def _display_url(self) -> str:
+        url = self._item.url
+        for prefix in ("https://", "http://"):
+            if url.startswith(prefix):
+                url = url[len(prefix):]
+                break
+        return url.rstrip("/")
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self._hovered_remove = False
+        self._pressed = False
+        self._pressed_remove = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        over_remove = self._remove_rect().contains(event.position())
+        if over_remove != self._hovered_remove:
+            self._hovered_remove = over_remove
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._remove_rect().contains(event.position()):
+                self._pressed_remove = True
+            else:
+                self._pressed = True
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            in_remove = self._remove_rect().contains(event.position())
+            in_row = self.rect().contains(event.position().toPoint())
+            was_remove = self._pressed_remove
+            was_row = self._pressed
+            self._pressed = False
+            self._pressed_remove = False
+            self.update()
+
+            if was_remove and in_remove:
+                self.remove_requested.emit(self._item.url)
+            elif was_row and in_row and not in_remove:
+                self.open_requested.emit(self._item.url)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self._pressed:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.button_pressed)
+            painter.drawRoundedRect(QRectF(0.0, 0.0, self.width(), self.height()), 8.0, 8.0)
+        elif self._hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.tab_hover_bg)
+            painter.drawRoundedRect(QRectF(0.0, 0.0, self.width(), self.height()), 8.0, 8.0)
+
+        icon_center = QPointF(18.0, self.height() / 2.0)
+        if self._icon is not None and not self._icon.isNull():
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            icon_rect = QRect(
+                int(round(icon_center.x() - 8.0)),
+                int(round(icon_center.y() - 8.0)),
+                16,
+                16,
+            )
+            self._icon.paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter)
+            painter.restore()
+        else:
+            _draw_globe_icon(painter, icon_center, self._theme.muted_foreground, radius=6.5)
+
+        remove_rect = self._remove_rect()
+        text_left = 34.0
+        text_right = (remove_rect.left() - 6.0) if self._hovered else (self.width() - 10.0)
+        text_width = max(0, int(text_right - text_left))
+
+        if text_width > 0:
+            title_font = QFont(self.font())
+            title_font.setPixelSize(13)
+            painter.setFont(title_font)
+            title_elided = QFontMetrics(title_font).elidedText(
+                self._item.title, Qt.TextElideMode.ElideRight, text_width
+            )
+            painter.setPen(self._theme.foreground)
+            painter.drawText(
+                QRectF(text_left, 7.0, float(text_width), 18.0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                title_elided,
+            )
+
+            url_font = QFont(self.font())
+            url_font.setPixelSize(11)
+            painter.setFont(url_font)
+            url_elided = QFontMetrics(url_font).elidedText(
+                self._display_url(), Qt.TextElideMode.ElideRight, text_width
+            )
+            painter.setPen(self._theme.muted_foreground)
+            painter.drawText(
+                QRectF(text_left, 25.0, float(text_width), 16.0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                url_elided,
+            )
+
+        if self._hovered:
+            if self._pressed_remove:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self._theme.button_pressed)
+                painter.drawEllipse(remove_rect)
+            elif self._hovered_remove:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self._theme.button_hover)
+                painter.drawEllipse(remove_rect)
+
+            pen = QPen(
+                self._theme.foreground if self._hovered_remove else self._theme.muted_foreground,
+                1.35,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+            painter.setPen(pen)
+            cx = remove_rect.center().x()
+            cy = remove_rect.center().y()
+            d = 3.3
+            painter.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
+            painter.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
+
+
+class FavouritesSidebar(QWidget):
+    open_requested = pyqtSignal(str)
+    close_requested = pyqtSignal()
+
+    def __init__(self, store: FavouritesStore, corner_radius: int = 10, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._store = store
+        self._corner_radius = corner_radius
+        self._theme = LIGHT_THEME
+        self._rows: list[FavouriteRowWidget] = []
+        self._dirty = True
+
+        self.setFixedWidth(280)
+        self.setMouseTracking(True)
+
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(1, 1, 1, 1)
+        root_layout.setSpacing(0)
+
+        header = QWidget(self)
+        header.setFixedHeight(44)
+        header.setMouseTracking(True)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(14, 0, 10, 0)
+        header_layout.setSpacing(8)
+
+        self._title_label = QLabel("Favourites", header)
+        title_font = QFont(self._title_label.font())
+        title_font.setPixelSize(14)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        self._title_label.setFont(title_font)
+
+        self._close_button = SidebarCloseButton("Close favourites", header)
+        self._close_button.clicked.connect(self.close_requested.emit)
+
+        header_layout.addWidget(self._title_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        header_layout.addWidget(self._close_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._header_divider = QWidget(self)
+        self._header_divider.setFixedHeight(1)
+
+        self._scroll_area = QScrollArea(self)
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_area.setMouseTracking(True)
+
+        self._list_container = QWidget(self._scroll_area)
+        self._list_container.setMouseTracking(True)
+        self._list_layout = QVBoxLayout(self._list_container)
+        self._list_layout.setContentsMargins(8, 8, 8, 8)
+        self._list_layout.setSpacing(4)
+        self._scroll_area.setWidget(self._list_container)
+
+        root_layout.addWidget(header)
+        root_layout.addWidget(self._header_divider)
+        root_layout.addWidget(self._scroll_area, 1)
+
+        self._store.changed.connect(self._mark_dirty_or_refresh)
+
+    def _mark_dirty_or_refresh(self) -> None:
+        if self.isVisible():
+            self._dirty = False
+            self.refresh()
+        else:
+            self._dirty = True
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._dirty:
+            self._dirty = False
+            self.refresh()
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self._title_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._close_button.set_theme(theme)
+        self._header_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
+        self._scroll_area.viewport().setStyleSheet("background: transparent;")
+        self._list_container.setStyleSheet("background: transparent;")
+        handle_color = theme.tab_separator.name()
+        self._scroll_area.setStyleSheet(
+            f"""
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 8px;
+                margin: 4px 2px 4px 0px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {handle_color};
+                border-radius: 3px;
+                min-height: 24px;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+            """
+        )
+        self._mark_dirty_or_refresh()
+        self.update()
+
+    def refresh(self) -> None:
+        self._dirty = False
+        self._rows.clear()
+        while self._list_layout.count():
+            item = self._list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        favourites = self._store.items()
+        if not favourites:
+            empty_label = QLabel(
+                "No favourites yet.\nHover the search bar and click the star to save a page.",
+                self._list_container,
+            )
+            empty_label.setWordWrap(True)
+            empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty_label.setStyleSheet(
+                f"color: {self._theme.muted_foreground.name()}; font-size: 12px; padding: 24px 12px; background: transparent;"
+            )
+            self._list_layout.addStretch(1)
+            self._list_layout.addWidget(empty_label)
+            self._list_layout.addStretch(2)
+            return
+
+        for fav in favourites:
+            row = FavouriteRowWidget(fav, self._theme, self._list_container)
+            row.open_requested.connect(self.open_requested.emit)
+            row.remove_requested.connect(self._store.remove)
+            self._rows.append(row)
+            self._list_layout.addWidget(row)
+        self._list_layout.addStretch(1)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        radius = float(self._corner_radius)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.background)
+        painter.drawRoundedRect(rect, radius, radius)
+
+
+class DownloadRowWidget(QWidget):
+    open_requested = pyqtSignal(str)
+    cancel_requested = pyqtSignal(str)
+    remove_requested = pyqtSignal(str)
+
+    def __init__(self, item: DownloadItem, theme: ThemeColors, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._item = item
+        self._theme = theme
+        self._hovered = False
+        self._hovered_action = False
+        self._pressed = False
+        self._pressed_action = False
+        self._indeterminate_phase = 0.0
+
+        self.setFixedHeight(60)
+        self.setMouseTracking(True)
+        self._sync_cursor_and_tooltip()
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_indeterminate_phase(self, phase: float) -> None:
+        if self._item.state == "downloading" and self._item.total_bytes <= 0:
+            self._indeterminate_phase = phase
+            self.update()
+
+    def _is_downloading(self) -> bool:
+        return self._item.state == "downloading"
+
+    def _show_action_button(self) -> bool:
+        return self._is_downloading() or self._hovered
+
+    def _action_rect(self) -> QRectF:
+        size = 24.0
+        return QRectF(self.width() - size - 6.0, (self.height() - size) / 2.0, size, size)
+
+    def _sync_cursor_and_tooltip(self) -> None:
+        if self._hovered_action:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setToolTip("Cancel download" if self._is_downloading() else "Remove from list")
+        elif self._item.state == "completed" and self._item.file_path:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setToolTip(self._item.file_path)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.setToolTip(self._item.file_path or self._item.filename)
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self._sync_cursor_and_tooltip()
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self._hovered_action = False
+        self._pressed = False
+        self._pressed_action = False
+        self._sync_cursor_and_tooltip()
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        over_action = self._show_action_button() and self._action_rect().contains(event.position())
+        if over_action != self._hovered_action:
+            self._hovered_action = over_action
+            self._sync_cursor_and_tooltip()
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._show_action_button() and self._action_rect().contains(event.position()):
+                self._pressed_action = True
+            elif self._item.state == "completed" and self._item.file_path:
+                self._pressed = True
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            in_action = self._show_action_button() and self._action_rect().contains(event.position())
+            in_row = self.rect().contains(event.position().toPoint())
+            was_action = self._pressed_action
+            was_row = self._pressed
+            self._pressed = False
+            self._pressed_action = False
+            self.update()
+
+            if was_action and in_action:
+                if self._is_downloading():
+                    self.cancel_requested.emit(self._item.id)
+                else:
+                    self.remove_requested.emit(self._item.id)
+            elif was_row and in_row and not in_action and self._item.state == "completed":
+                self.open_requested.emit(self._item.file_path)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def _details_text(self) -> str:
+        item = self._item
+        if item.state == "downloading":
+            received = _format_bytes(item.received_bytes)
+            if item.total_bytes > 0:
+                total = _format_bytes(item.total_bytes)
+                pct = min(100, int((item.received_bytes / item.total_bytes) * 100))
+                return f"{received} / {total} · {pct}%"
+            return f"{received} · Downloading..." if received else "Downloading..."
+        if item.state == "cancelled":
+            return "Cancelled"
+        if item.state == "interrupted":
+            return "Download failed"
+        size_text = _format_bytes(item.total_bytes if item.total_bytes >= 0 else item.received_bytes)
+        ext = Path(item.filename).suffix.lstrip(".").upper()
+        if size_text and ext:
+            return f"{size_text} · {ext}"
+        return size_text or "Completed"
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self._pressed:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.button_pressed)
+            painter.drawRoundedRect(QRectF(0.0, 0.0, self.width(), self.height()), 8.0, 8.0)
+        elif self._hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.tab_hover_bg)
+            painter.drawRoundedRect(QRectF(0.0, 0.0, self.width(), self.height()), 8.0, 8.0)
+
+        icon_rect = QRectF(10.0, (self.height() - 32.0) / 2.0, 26.0, 32.0)
+        _draw_filetype_icon(painter, icon_rect, self._item.filename, self._theme)
+
+        show_action = self._show_action_button()
+        action_rect = self._action_rect()
+        text_left = 46.0
+        text_right = (action_rect.left() - 8.0) if show_action else (self.width() - 10.0)
+        text_width = max(0, int(text_right - text_left))
+
+        if text_width > 0:
+            name_font = QFont(self.font())
+            name_font.setPixelSize(13)
+            painter.setFont(name_font)
+            name_elided = QFontMetrics(name_font).elidedText(
+                self._item.filename,
+                Qt.TextElideMode.ElideMiddle,
+                text_width,
+            )
+            painter.setPen(self._theme.foreground)
+
+            if self._is_downloading():
+                painter.drawText(
+                    QRectF(text_left, 8.0, float(text_width), 18.0),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    name_elided,
+                )
+
+                # Progress bar below the file name
+                bar_rect = QRectF(text_left, 30.0, float(text_width), 5.0)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self._theme.tab_divider)
+                painter.drawRoundedRect(bar_rect, 2.5, 2.5)
+
+                painter.setBrush(self._theme.accent)
+                if self._item.total_bytes > 0:
+                    ratio = max(0.0, min(1.0, self._item.received_bytes / self._item.total_bytes))
+                    fill_w = max(5.0 if ratio > 0 else 0.0, bar_rect.width() * ratio)
+                    if fill_w > 0.0:
+                        painter.drawRoundedRect(
+                            QRectF(bar_rect.left(), bar_rect.top(), min(bar_rect.width(), fill_w), bar_rect.height()),
+                            2.5,
+                            2.5,
+                        )
+                else:
+                    seg_w = bar_rect.width() * 0.34
+                    travel = bar_rect.width() - seg_w
+                    seg_x = bar_rect.left() + travel * (0.5 - 0.5 * math.cos(self._indeterminate_phase * 2.0 * math.pi))
+                    painter.drawRoundedRect(
+                        QRectF(seg_x, bar_rect.top(), seg_w, bar_rect.height()),
+                        2.5,
+                        2.5,
+                    )
+
+                details_font = QFont(self.font())
+                details_font.setPixelSize(11)
+                painter.setFont(details_font)
+                details_elided = QFontMetrics(details_font).elidedText(
+                    self._details_text(),
+                    Qt.TextElideMode.ElideRight,
+                    text_width,
+                )
+                painter.setPen(self._theme.muted_foreground)
+                painter.drawText(
+                    QRectF(text_left, 39.0, float(text_width), 15.0),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    details_elided,
+                )
+            else:
+                painter.drawText(
+                    QRectF(text_left, 12.0, float(text_width), 18.0),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    name_elided,
+                )
+
+                details_font = QFont(self.font())
+                details_font.setPixelSize(11)
+                painter.setFont(details_font)
+                details_elided = QFontMetrics(details_font).elidedText(
+                    self._details_text(),
+                    Qt.TextElideMode.ElideRight,
+                    text_width,
+                )
+                painter.setPen(self._theme.muted_foreground)
+                painter.drawText(
+                    QRectF(text_left, 32.0, float(text_width), 16.0),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    details_elided,
+                )
+
+        if show_action:
+            if self._pressed_action:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self._theme.button_pressed)
+                painter.drawEllipse(action_rect)
+            elif self._hovered_action:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self._theme.button_hover)
+                painter.drawEllipse(action_rect)
+
+            pen = QPen(
+                self._theme.foreground if (self._hovered_action or self._is_downloading()) else self._theme.muted_foreground,
+                1.4,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+            painter.setPen(pen)
+            cx = action_rect.center().x()
+            cy = action_rect.center().y()
+            d = 3.5
+            painter.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
+            painter.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
+
+
+class DownloadsSidebar(QWidget):
+    open_requested = pyqtSignal(str)
+    close_requested = pyqtSignal()
+
+    def __init__(self, store: DownloadsStore, corner_radius: int = 10, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._store = store
+        self._corner_radius = corner_radius
+        self._theme = LIGHT_THEME
+        self._rows: dict[str, DownloadRowWidget] = {}
+        self._anim_phase = 0.0
+        self._dirty = True
+
+        self.setFixedWidth(280)
+        self.setMouseTracking(True)
+
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(1, 1, 1, 1)
+        root_layout.setSpacing(0)
+
+        header = QWidget(self)
+        header.setFixedHeight(44)
+        header.setMouseTracking(True)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(14, 0, 10, 0)
+        header_layout.setSpacing(8)
+
+        self._title_label = QLabel("Downloads", header)
+        title_font = QFont(self._title_label.font())
+        title_font.setPixelSize(14)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        self._title_label.setFont(title_font)
+
+        self._close_button = SidebarCloseButton("Close downloads", header)
+        self._close_button.clicked.connect(self.close_requested.emit)
+
+        header_layout.addWidget(self._title_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        header_layout.addWidget(self._close_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._header_divider = QWidget(self)
+        self._header_divider.setFixedHeight(1)
+
+        self._scroll_area = QScrollArea(self)
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_area.setMouseTracking(True)
+
+        self._list_container = QWidget(self._scroll_area)
+        self._list_container.setMouseTracking(True)
+        self._list_layout = QVBoxLayout(self._list_container)
+        self._list_layout.setContentsMargins(8, 8, 8, 8)
+        self._list_layout.setSpacing(4)
+        self._scroll_area.setWidget(self._list_container)
+
+        root_layout.addWidget(header)
+        root_layout.addWidget(self._header_divider)
+        root_layout.addWidget(self._scroll_area, 1)
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(40)
+        self._anim_timer.timeout.connect(self._tick_animation)
+
+        self._store.changed.connect(self._mark_dirty_or_refresh)
+        self._store.item_updated.connect(self._on_item_updated)
+
+    def _mark_dirty_or_refresh(self) -> None:
+        if self.isVisible():
+            self._dirty = False
+            self.refresh()
+        else:
+            self._dirty = True
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._dirty:
+            self._dirty = False
+            self.refresh()
+        else:
+            self._sync_animation_timer()
+
+    def hideEvent(self, event) -> None:
+        if self._anim_timer.isActive():
+            self._anim_timer.stop()
+        super().hideEvent(event)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self._title_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._close_button.set_theme(theme)
+        self._header_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
+        self._scroll_area.viewport().setStyleSheet("background: transparent;")
+        self._list_container.setStyleSheet("background: transparent;")
+        handle_color = theme.tab_separator.name()
+        self._scroll_area.setStyleSheet(
+            f"""
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 8px;
+                margin: 4px 2px 4px 0px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {handle_color};
+                border-radius: 3px;
+                min-height: 24px;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+            """
+        )
+        self._mark_dirty_or_refresh()
+        self.update()
+
+    def _sync_animation_timer(self) -> None:
+        if self.isVisible() and self._store.has_indeterminate_downloads():
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        elif self._anim_timer.isActive():
+            self._anim_timer.stop()
+
+    def _tick_animation(self) -> None:
+        self._anim_phase = (self._anim_phase + 0.025) % 1.0
+        for row in self._rows.values():
+            row.set_indeterminate_phase(self._anim_phase)
+
+    def _on_item_updated(self, item_id: str) -> None:
+        if not self.isVisible():
+            self._dirty = True
+            return
+        row = self._rows.get(item_id)
+        if row is not None:
+            row.update()
+        self._sync_animation_timer()
+
+    def refresh(self) -> None:
+        self._dirty = False
+        self._rows.clear()
+        while self._list_layout.count():
+            item = self._list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        downloads = self._store.items()
+        if not downloads:
+            empty_label = QLabel(
+                "No recent downloads.",
+                self._list_container,
+            )
+            empty_label.setWordWrap(True)
+            empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty_label.setStyleSheet(
+                f"color: {self._theme.muted_foreground.name()}; font-size: 12px; padding: 24px 12px; background: transparent;"
+            )
+            self._list_layout.addStretch(1)
+            self._list_layout.addWidget(empty_label)
+            self._list_layout.addStretch(2)
+            self._sync_animation_timer()
+            return
+
+        for dl in downloads:
+            row = DownloadRowWidget(dl, self._theme, self._list_container)
+            row.open_requested.connect(self.open_requested.emit)
+            row.cancel_requested.connect(self._store.cancel)
+            row.remove_requested.connect(self._store.remove)
+            self._rows[dl.id] = row
+            self._list_layout.addWidget(row)
+        self._list_layout.addStretch(1)
+        self._sync_animation_timer()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        radius = float(self._corner_radius)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.background)
+        painter.drawRoundedRect(rect, radius, radius)
+
+
+class PaginationButton(QAbstractButton):
+    def __init__(self, direction: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._direction = direction
+        self._theme = LIGHT_THEME
+        self._hovered = False
+
+        self.setFixedSize(26, 26)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setToolTip("Previous page" if direction == "prev" else "Next page")
+        self._sync_cursor()
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def _sync_cursor(self) -> None:
+        self.setCursor(
+            Qt.CursorShape.PointingHandCursor if self.isEnabled() else Qt.CursorShape.ArrowCursor
+        )
+
+    def changeEvent(self, event: QEvent) -> None:
+        if event.type() == QEvent.Type.EnabledChange:
+            self._sync_cursor()
+            self.update()
+        super().changeEvent(event)
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def sizeHint(self) -> QSize:
+        return QSize(26, 26)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self.isEnabled():
+            bg: QColor | None = None
+            if self.isDown():
+                bg = self._theme.button_pressed
+            elif self._hovered:
+                bg = self._theme.button_hover
+            if bg is not None:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(bg)
+                painter.drawEllipse(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+
+        fg = self._theme.foreground if self.isEnabled() else self._theme.muted_foreground
+        pen = QPen(fg, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        path = QPainterPath()
+        if self._direction == "prev":
+            path.moveTo(cx + 2.2, cy - 4.2)
+            path.lineTo(cx - 2.2, cy)
+            path.lineTo(cx + 2.2, cy + 4.2)
+        else:
+            path.moveTo(cx - 2.2, cy - 4.2)
+            path.lineTo(cx + 2.2, cy)
+            path.lineTo(cx - 2.2, cy + 4.2)
+        painter.drawPath(path)
+
+
+class HistoryRowWidget(QWidget):
+    open_requested = pyqtSignal(str)
+    remove_requested = pyqtSignal(str)
+
+    def __init__(self, entry: HistoryEntry, theme: ThemeColors, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._entry = entry
+        self._icon = _base64_to_icon(entry.icon_data)
+        self._theme = theme
+        self._hovered = False
+        self._hovered_remove = False
+        self._pressed = False
+        self._pressed_remove = False
+
+        self.setFixedHeight(50)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(entry.url)
+
+    def _remove_rect(self) -> QRectF:
+        size = 22.0
+        return QRectF(self.width() - size - 6.0, (self.height() - size) / 2.0, size, size)
+
+    def _subtitle_text(self) -> str:
+        host = urlparse(self._entry.url).netloc or self._entry.url
+        when = _format_history_timestamp(self._entry.visited_at)
+        return f"{host} · {when}" if when else host
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self._hovered_remove = False
+        self._pressed = False
+        self._pressed_remove = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        over_remove = self._remove_rect().contains(event.position())
+        if over_remove != self._hovered_remove:
+            self._hovered_remove = over_remove
+            self.setToolTip("Remove from history" if over_remove else self._entry.url)
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._remove_rect().contains(event.position()):
+                self._pressed_remove = True
+            else:
+                self._pressed = True
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            in_remove = self._remove_rect().contains(event.position())
+            in_row = self.rect().contains(event.position().toPoint())
+            was_remove = self._pressed_remove
+            was_row = self._pressed
+            self._pressed = False
+            self._pressed_remove = False
+            self.update()
+
+            if was_remove and in_remove:
+                self.remove_requested.emit(self._entry.id)
+            elif was_row and in_row and not in_remove:
+                self.open_requested.emit(self._entry.url)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self._pressed:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.button_pressed)
+            painter.drawRoundedRect(QRectF(0.0, 0.0, self.width(), self.height()), 8.0, 8.0)
+        elif self._hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.tab_hover_bg)
+            painter.drawRoundedRect(QRectF(0.0, 0.0, self.width(), self.height()), 8.0, 8.0)
+
+        icon_center = QPointF(18.0, self.height() / 2.0)
+        if self._icon is not None and not self._icon.isNull():
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            icon_rect = QRect(
+                int(round(icon_center.x() - 8.0)),
+                int(round(icon_center.y() - 8.0)),
+                16,
+                16,
+            )
+            self._icon.paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter)
+            painter.restore()
+        else:
+            _draw_globe_icon(painter, icon_center, self._theme.muted_foreground, radius=6.5)
+
+        remove_rect = self._remove_rect()
+        text_left = 34.0
+        text_right = (remove_rect.left() - 6.0) if self._hovered else (self.width() - 10.0)
+        text_width = max(0, int(text_right - text_left))
+
+        if text_width > 0:
+            title_font = QFont(self.font())
+            title_font.setPixelSize(13)
+            painter.setFont(title_font)
+            title_elided = QFontMetrics(title_font).elidedText(
+                self._entry.title, Qt.TextElideMode.ElideRight, text_width
+            )
+            painter.setPen(self._theme.foreground)
+            painter.drawText(
+                QRectF(text_left, 8.0, float(text_width), 18.0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                title_elided,
+            )
+
+            sub_font = QFont(self.font())
+            sub_font.setPixelSize(11)
+            painter.setFont(sub_font)
+            sub_elided = QFontMetrics(sub_font).elidedText(
+                self._subtitle_text(), Qt.TextElideMode.ElideRight, text_width
+            )
+            painter.setPen(self._theme.muted_foreground)
+            painter.drawText(
+                QRectF(text_left, 26.0, float(text_width), 16.0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                sub_elided,
+            )
+
+        if self._hovered:
+            if self._pressed_remove:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self._theme.button_pressed)
+                painter.drawEllipse(remove_rect)
+            elif self._hovered_remove:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self._theme.button_hover)
+                painter.drawEllipse(remove_rect)
+
+            pen = QPen(
+                self._theme.foreground if self._hovered_remove else self._theme.muted_foreground,
+                1.35,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+            )
+            painter.setPen(pen)
+            cx = remove_rect.center().x()
+            cy = remove_rect.center().y()
+            d = 3.3
+            painter.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
+            painter.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
+
+
+class HistorySidebar(QWidget):
+    PAGE_SIZE = 15
+
+    open_requested = pyqtSignal(str)
+    close_requested = pyqtSignal()
+
+    def __init__(self, store: HistoryStore, corner_radius: int = 10, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._store = store
+        self._corner_radius = corner_radius
+        self._theme = LIGHT_THEME
+        self._current_page = 0
+        self._dirty = True
+
+        self.setFixedWidth(280)
+        self.setMouseTracking(True)
+
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(1, 1, 1, 1)
+        root_layout.setSpacing(0)
+
+        header = QWidget(self)
+        header.setFixedHeight(44)
+        header.setMouseTracking(True)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(14, 0, 10, 0)
+        header_layout.setSpacing(8)
+
+        self._title_label = QLabel("History", header)
+        title_font = QFont(self._title_label.font())
+        title_font.setPixelSize(14)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        self._title_label.setFont(title_font)
+
+        self._range_label = QLabel("Last 7 days", header)
+        range_font = QFont(self._range_label.font())
+        range_font.setPixelSize(11)
+        self._range_label.setFont(range_font)
+
+        self._close_button = SidebarCloseButton("Close history", header)
+        self._close_button.clicked.connect(self.close_requested.emit)
+
+        header_layout.addWidget(self._title_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        header_layout.addWidget(self._range_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        header_layout.addWidget(self._close_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._header_divider = QWidget(self)
+        self._header_divider.setFixedHeight(1)
+
+        self._scroll_area = QScrollArea(self)
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_area.setMouseTracking(True)
+
+        self._list_container = QWidget(self._scroll_area)
+        self._list_container.setMouseTracking(True)
+        self._list_layout = QVBoxLayout(self._list_container)
+        self._list_layout.setContentsMargins(8, 8, 8, 8)
+        self._list_layout.setSpacing(4)
+        self._scroll_area.setWidget(self._list_container)
+
+        self._footer_divider = QWidget(self)
+        self._footer_divider.setFixedHeight(1)
+
+        self._footer = QWidget(self)
+        self._footer.setFixedHeight(40)
+        self._footer.setMouseTracking(True)
+        footer_layout = QHBoxLayout(self._footer)
+        footer_layout.setContentsMargins(10, 0, 10, 0)
+        footer_layout.setSpacing(8)
+
+        self._prev_button = PaginationButton("prev", self._footer)
+        self._prev_button.clicked.connect(self._prev_page)
+
+        self._page_label = QLabel("Page 1 of 1", self._footer)
+        self._page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        page_font = QFont(self._page_label.font())
+        page_font.setPixelSize(12)
+        self._page_label.setFont(page_font)
+
+        self._next_button = PaginationButton("next", self._footer)
+        self._next_button.clicked.connect(self._next_page)
+
+        footer_layout.addWidget(self._prev_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        footer_layout.addWidget(self._page_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        footer_layout.addWidget(self._next_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        root_layout.addWidget(header)
+        root_layout.addWidget(self._header_divider)
+        root_layout.addWidget(self._scroll_area, 1)
+        root_layout.addWidget(self._footer_divider)
+        root_layout.addWidget(self._footer)
+
+        self._store.changed.connect(self._mark_dirty_or_refresh)
+
+    def _mark_dirty_or_refresh(self) -> None:
+        if self.isVisible():
+            self._dirty = False
+            self.refresh()
+        else:
+            self._dirty = True
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._dirty:
+            self._dirty = False
+            self.refresh()
+
+    def reset_to_first_page(self) -> None:
+        self._current_page = 0
+        self._mark_dirty_or_refresh()
+
+    def _prev_page(self) -> None:
+        if self._current_page > 0:
+            self._current_page -= 1
+            self.refresh()
+            self._scroll_area.verticalScrollBar().setValue(0)
+
+    def _next_page(self) -> None:
+        total_pages = self._total_pages(len(self._store.entries()))
+        if self._current_page + 1 < total_pages:
+            self._current_page += 1
+            self.refresh()
+            self._scroll_area.verticalScrollBar().setValue(0)
+
+    def _total_pages(self, count: int) -> int:
+        return max(1, math.ceil(count / self.PAGE_SIZE))
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self._title_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._range_label.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
+        self._close_button.set_theme(theme)
+        self._header_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
+        self._footer_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
+        self._page_label.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
+        self._prev_button.set_theme(theme)
+        self._next_button.set_theme(theme)
+        self._scroll_area.viewport().setStyleSheet("background: transparent;")
+        self._list_container.setStyleSheet("background: transparent;")
+        handle_color = theme.tab_separator.name()
+        self._scroll_area.setStyleSheet(
+            f"""
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 8px;
+                margin: 4px 2px 4px 0px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {handle_color};
+                border-radius: 3px;
+                min-height: 24px;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+            """
+        )
+        self._mark_dirty_or_refresh()
+        self.update()
+
+    def refresh(self) -> None:
+        self._dirty = False
+        while self._list_layout.count():
+            item = self._list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        entries = self._store.entries()
+        total_pages = self._total_pages(len(entries))
+        if self._current_page >= total_pages:
+            self._current_page = total_pages - 1
+
+        if not entries:
+            empty_label = QLabel(
+                "No browsing history in the last 7 days.",
+                self._list_container,
+            )
+            empty_label.setWordWrap(True)
+            empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty_label.setStyleSheet(
+                f"color: {self._theme.muted_foreground.name()}; font-size: 12px; padding: 24px 12px; background: transparent;"
+            )
+            self._list_layout.addStretch(1)
+            self._list_layout.addWidget(empty_label)
+            self._list_layout.addStretch(2)
+            self._footer.setVisible(False)
+            self._footer_divider.setVisible(False)
+            return
+
+        start = self._current_page * self.PAGE_SIZE
+        page_entries = entries[start : start + self.PAGE_SIZE]
+        for entry in page_entries:
+            row = HistoryRowWidget(entry, self._theme, self._list_container)
+            row.open_requested.connect(self.open_requested.emit)
+            row.remove_requested.connect(self._store.remove)
+            self._list_layout.addWidget(row)
+        self._list_layout.addStretch(1)
+
+        self._footer.setVisible(True)
+        self._footer_divider.setVisible(True)
+        self._page_label.setText(f"Page {self._current_page + 1} of {total_pages}")
+        self._prev_button.setEnabled(self._current_page > 0)
+        self._next_button.setEnabled(self._current_page + 1 < total_pages)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        radius = float(self._corner_radius)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.background)
+        painter.drawRoundedRect(rect, radius, radius)
+
+
+def _draw_menu_icon(painter: QPainter, kind: str, cx: float, cy: float, color: QColor) -> None:
+    pen = QPen(color, 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    if kind == "new_tab":
+        painter.drawRoundedRect(QRectF(cx - 6.0, cy - 4.8, 12.0, 9.6), 2.0, 2.0)
+        painter.drawLine(QPointF(cx - 6.0, cy - 1.4), QPointF(cx + 6.0, cy - 1.4))
+    elif kind == "new_window":
+        path = QPainterPath()
+        path.moveTo(cx + 1.0, cy - 5.2)
+        path.lineTo(cx - 4.5, cy - 5.2)
+        path.quadTo(cx - 6.0, cy - 5.2, cx - 6.0, cy - 3.7)
+        path.lineTo(cx - 6.0, cy + 3.7)
+        path.quadTo(cx - 6.0, cy + 5.2, cx - 4.5, cy + 5.2)
+        path.lineTo(cx + 4.5, cy + 5.2)
+        path.quadTo(cx + 6.0, cy + 5.2, cx + 6.0, cy + 3.7)
+        path.lineTo(cx + 6.0, cy - 0.5)
+        painter.drawPath(path)
+        painter.drawLine(QPointF(cx + 4.2, cy - 6.2), QPointF(cx + 4.2, cy - 1.8))
+        painter.drawLine(QPointF(cx + 2.0, cy - 4.0), QPointF(cx + 6.4, cy - 4.0))
+    elif kind == "incognito":
+        # Hat crown + brim + glasses
+        hat = QPainterPath()
+        hat.moveTo(cx - 4.2, cy - 0.6)
+        hat.lineTo(cx - 2.6, cy - 5.2)
+        hat.lineTo(cx + 2.6, cy - 5.2)
+        hat.lineTo(cx + 4.2, cy - 0.6)
+        painter.drawPath(hat)
+        painter.drawLine(QPointF(cx - 6.4, cy - 0.6), QPointF(cx + 6.4, cy - 0.6))
+        painter.drawEllipse(QPointF(cx - 3.1, cy + 3.0), 2.1, 2.1)
+        painter.drawEllipse(QPointF(cx + 3.1, cy + 3.0), 2.1, 2.1)
+        painter.drawLine(QPointF(cx - 1.0, cy + 3.0), QPointF(cx + 1.0, cy + 3.0))
+    elif kind == "history":
+        r = 5.2
+        painter.drawArc(QRectF(cx - r, cy - r, r * 2.0, r * 2.0), 135 * 16, -295 * 16)
+        tx = cx + r * math.cos(math.radians(135))
+        ty = cy - r * math.sin(math.radians(135))
+        arrow = QPainterPath()
+        arrow.moveTo(tx + 2.6, ty)
+        arrow.lineTo(tx, ty)
+        arrow.lineTo(tx, ty - 2.6)
+        painter.drawPath(arrow)
+        hands = QPainterPath()
+        hands.moveTo(cx, cy - 2.6)
+        hands.lineTo(cx, cy)
+        hands.lineTo(cx + 2.2, cy + 1.3)
+        painter.drawPath(hands)
+    elif kind == "downloads":
+        painter.drawLine(QPointF(cx, cy - 5.2), QPointF(cx, cy + 1.8))
+        head = QPainterPath()
+        head.moveTo(cx - 3.0, cy - 1.1)
+        head.lineTo(cx, cy + 1.8)
+        head.lineTo(cx + 3.0, cy - 1.1)
+        painter.drawPath(head)
+        tray = QPainterPath()
+        tray.moveTo(cx - 5.2, cy + 2.6)
+        tray.lineTo(cx - 5.2, cy + 5.0)
+        tray.lineTo(cx + 5.2, cy + 5.0)
+        tray.lineTo(cx + 5.2, cy + 2.6)
+        painter.drawPath(tray)
+    elif kind == "favourites":
+        painter.drawPath(_star_path(cx, cy, 5.8, 2.5))
+    elif kind == "key":
+        painter.drawEllipse(QPointF(cx - 2.8, cy), 2.8, 2.8)
+        painter.drawLine(QPointF(cx, cy), QPointF(cx + 6.0, cy))
+        painter.drawLine(QPointF(cx + 3.4, cy), QPointF(cx + 3.4, cy + 2.4))
+        painter.drawLine(QPointF(cx + 5.6, cy), QPointF(cx + 5.6, cy + 2.8))
+    elif kind == "shield":
+        shield = QPainterPath()
+        shield.moveTo(cx, cy - 5.8)
+        shield.lineTo(cx + 5.0, cy - 3.8)
+        shield.lineTo(cx + 5.0, cy + 0.3)
+        shield.quadTo(cx + 5.0, cy + 4.0, cx, cy + 5.8)
+        shield.quadTo(cx - 5.0, cy + 4.0, cx - 5.0, cy + 0.3)
+        shield.lineTo(cx - 5.0, cy - 3.8)
+        shield.closeSubpath()
+        painter.drawPath(shield)
+        check = QPainterPath()
+        check.moveTo(cx - 2.2, cy + 0.2)
+        check.lineTo(cx - 0.5, cy + 1.9)
+        check.lineTo(cx + 2.5, cy - 1.5)
+        painter.drawPath(check)
+    elif kind == "palette":
+        # Artist palette outline with paint dots
+        painter.drawEllipse(QPointF(cx, cy), 5.6, 5.2)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        for dx, dy in ((-2.4, -1.6), (0.0, -2.5), (2.4, -1.2), (-2.0, 1.6)):
+            painter.drawEllipse(QPointF(cx + dx, cy + dy), 0.9, 0.9)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(pen)
+        painter.drawEllipse(QPointF(cx + 2.0, cy + 1.8), 1.2, 1.2)
+    elif kind == "trash":
+        painter.drawLine(QPointF(cx - 5.4, cy - 3.4), QPointF(cx + 5.4, cy - 3.4))
+        painter.drawLine(QPointF(cx - 2.0, cy - 5.4), QPointF(cx + 2.0, cy - 5.4))
+        painter.drawLine(QPointF(cx - 2.0, cy - 5.4), QPointF(cx - 2.4, cy - 3.4))
+        painter.drawLine(QPointF(cx + 2.0, cy - 5.4), QPointF(cx + 2.4, cy - 3.4))
+        body = QPainterPath()
+        body.moveTo(cx - 4.2, cy - 3.4)
+        body.lineTo(cx - 3.5, cy + 5.2)
+        body.lineTo(cx + 3.5, cy + 5.2)
+        body.lineTo(cx + 4.2, cy - 3.4)
+        painter.drawPath(body)
+        painter.drawLine(QPointF(cx - 1.4, cy - 1.0), QPointF(cx - 1.2, cy + 3.0))
+        painter.drawLine(QPointF(cx + 1.4, cy - 1.0), QPointF(cx + 1.2, cy + 3.0))
+    elif kind == "zoom":
+        painter.drawEllipse(QPointF(cx - 1.4, cy - 1.4), 4.2, 4.2)
+        painter.drawLine(QPointF(cx + 1.7, cy + 1.7), QPointF(cx + 5.2, cy + 5.2))
+    elif kind == "print":
+        painter.drawRect(QRectF(cx - 3.6, cy - 5.6, 7.2, 3.2))
+        painter.drawRoundedRect(QRectF(cx - 5.8, cy - 2.4, 11.6, 5.8), 1.5, 1.5)
+        painter.drawRect(QRectF(cx - 3.6, cy + 1.4, 7.2, 4.2))
+    elif kind == "save":
+        painter.drawRoundedRect(QRectF(cx - 5.2, cy - 5.2, 10.4, 10.4), 1.5, 1.5)
+        painter.drawRect(QRectF(cx - 2.6, cy - 5.2, 5.2, 3.4))
+        painter.drawRect(QRectF(cx - 3.0, cy + 0.6, 6.0, 4.6))
+    elif kind == "source":
+        left = QPainterPath()
+        left.moveTo(cx - 2.2, cy - 3.8)
+        left.lineTo(cx - 5.8, cy)
+        left.lineTo(cx - 2.2, cy + 3.8)
+        painter.drawPath(left)
+        right = QPainterPath()
+        right.moveTo(cx + 2.2, cy - 3.8)
+        right.lineTo(cx + 5.8, cy)
+        right.lineTo(cx + 2.2, cy + 3.8)
+        painter.drawPath(right)
+        painter.drawLine(QPointF(cx + 0.8, cy - 4.4), QPointF(cx - 0.8, cy + 4.4))
+    elif kind == "refresh":
+        r = 5.0
+        painter.drawArc(QRectF(cx - r, cy - r, r * 2.0, r * 2.0), 45 * 16, 295 * 16)
+        tx = cx + r * math.cos(math.radians(45))
+        ty = cy - r * math.sin(math.radians(45))
+        arrow = QPainterPath()
+        arrow.moveTo(tx, ty - 2.8)
+        arrow.lineTo(tx, ty)
+        arrow.lineTo(tx - 2.8, ty)
+        painter.drawPath(arrow)
+    elif kind == "exit":
+        door = QPainterPath()
+        door.moveTo(cx - 0.5, cy - 5.2)
+        door.lineTo(cx - 4.8, cy - 5.2)
+        door.lineTo(cx - 4.8, cy + 5.2)
+        door.lineTo(cx - 0.5, cy + 5.2)
+        painter.drawPath(door)
+        painter.drawLine(QPointF(cx - 1.4, cy), QPointF(cx + 5.2, cy))
+        head = QPainterPath()
+        head.moveTo(cx + 2.2, cy - 3.0)
+        head.lineTo(cx + 5.2, cy)
+        head.lineTo(cx + 2.2, cy + 3.0)
+        painter.drawPath(head)
+
+
+class MenuQuickTile(QAbstractButton):
+    def __init__(self, icon_kind: str, label: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._icon_kind = icon_kind
+        self._label = label
+        self._theme = LIGHT_THEME
+        self._hovered = False
+
+        self.setFixedHeight(58)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self.isDown():
+            bg = self._theme.button_pressed
+        elif self._hovered:
+            bg = self._theme.toolbar_bg
+        else:
+            bg = self._theme.background
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        painter.setPen(QPen(self._theme.tab_separator, 1.0))
+        painter.setBrush(bg)
+        painter.drawRoundedRect(rect, 10.0, 10.0)
+
+        cx = self.width() / 2.0
+        _draw_menu_icon(painter, self._icon_kind, cx, 21.0, self._theme.foreground)
+
+        font = QFont(self.font())
+        font.setPixelSize(11)
+        painter.setFont(font)
+        painter.setPen(self._theme.foreground)
+        painter.drawText(
+            QRectF(4.0, 34.0, self.width() - 8.0, 18.0),
+            Qt.AlignmentFlag.AlignCenter,
+            self._label,
+        )
+
+
+class MenuRowButton(QAbstractButton):
+    def __init__(
+        self,
+        icon_kind: str,
+        label: str,
+        shortcut: str = "",
+        chevron: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._icon_kind = icon_kind
+        self._label = label
+        self._shortcut = shortcut
+        self._chevron = chevron
+        self._theme = LIGHT_THEME
+        self._hovered = False
+
+        self.setFixedHeight(38)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_shortcut(self, shortcut: str) -> None:
+        if self._shortcut != shortcut:
+            self._shortcut = shortcut
+            self.update()
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self.isDown():
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.button_pressed)
+            painter.drawRoundedRect(QRectF(4.0, 2.0, self.width() - 8.0, self.height() - 4.0), 7.0, 7.0)
+        elif self._hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.tab_hover_bg)
+            painter.drawRoundedRect(QRectF(4.0, 2.0, self.width() - 8.0, self.height() - 4.0), 7.0, 7.0)
+
+        cy = self.height() / 2.0
+        _draw_menu_icon(painter, self._icon_kind, 20.0, cy, self._theme.foreground)
+
+        right_bound = float(self.width()) - 14.0
+        if self._chevron:
+            pen = QPen(self._theme.muted_foreground, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            cx = float(self.width()) - 16.0
+            chev = QPainterPath()
+            chev.moveTo(cx - 2.0, cy - 3.6)
+            chev.lineTo(cx + 1.8, cy)
+            chev.lineTo(cx - 2.0, cy + 3.6)
+            painter.drawPath(chev)
+            right_bound = cx - 10.0
+        if self._shortcut:
+            sc_font = QFont(self.font())
+            sc_font.setPixelSize(11)
+            painter.setFont(sc_font)
+            sc_w = QFontMetrics(sc_font).horizontalAdvance(self._shortcut)
+            painter.setPen(self._theme.muted_foreground)
+            painter.drawText(
+                QRectF(right_bound - sc_w, 0.0, float(sc_w), float(self.height())),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                self._shortcut,
+            )
+            right_bound -= sc_w + 10.0
+
+        text_left = 38.0
+        text_width = max(0, int(right_bound - text_left))
+        if text_width > 0:
+            font = QFont(self.font())
+            font.setPixelSize(12)
+            painter.setFont(font)
+            elided = QFontMetrics(font).elidedText(self._label, Qt.TextElideMode.ElideRight, text_width)
+            painter.setPen(self._theme.foreground)
+            painter.drawText(
+                QRectF(text_left, 0.0, float(text_width), float(self.height())),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                elided,
+            )
+
+
+class MenuCard(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self.setMouseTracking(True)
+
+        self.card_layout = QVBoxLayout(self)
+        self.card_layout.setContentsMargins(0, 4, 0, 4)
+        self.card_layout.setSpacing(0)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.toolbar_bg)
+        painter.drawRoundedRect(rect, 10.0, 10.0)
+
+
+class ZoomToolButton(QAbstractButton):
+    def __init__(self, kind: str, tooltip: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._kind = kind
+        self._theme = LIGHT_THEME
+        self._hovered = False
+
+        self.setFixedSize(26, 26)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(tooltip)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self.isDown():
+            bg = self._theme.button_pressed
+        elif self._hovered:
+            bg = self._theme.button_hover
+        else:
+            bg = self._theme.tab_hover_bg
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(bg)
+        painter.drawEllipse(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+
+        pen = QPen(self._theme.foreground, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        if self._kind == "minus":
+            painter.drawLine(QPointF(cx - 4.0, cy), QPointF(cx + 4.0, cy))
+        elif self._kind == "plus":
+            painter.drawLine(QPointF(cx - 4.0, cy), QPointF(cx + 4.0, cy))
+            painter.drawLine(QPointF(cx, cy - 4.0), QPointF(cx, cy + 4.0))
+        elif self._kind == "fullscreen":
+            d = 4.6
+            arm = 2.6
+            for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                corner = QPainterPath()
+                corner.moveTo(cx + sx * d, cy + sy * (d - arm))
+                corner.lineTo(cx + sx * d, cy + sy * d)
+                corner.lineTo(cx + sx * (d - arm), cy + sy * d)
+                painter.drawPath(corner)
+
+
+class ZoomPercentButton(QAbstractButton):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._percent = 100
+        self._hovered = False
+
+        self.setFixedSize(44, 26)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Reset zoom (Ctrl+0)")
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_percent(self, percent: int) -> None:
+        if self._percent != percent:
+            self._percent = percent
+            self.update()
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self.isDown():
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.button_pressed)
+            painter.drawRoundedRect(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0), 6.0, 6.0)
+        elif self._hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.button_hover)
+            painter.drawRoundedRect(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0), 6.0, 6.0)
+
+        font = QFont(self.font())
+        font.setPixelSize(12)
+        painter.setFont(font)
+        painter.setPen(self._theme.foreground)
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, f"{self._percent}%")
+
+
+class MenuZoomCard(QWidget):
+    zoom_out_requested = pyqtSignal()
+    zoom_in_requested = pyqtSignal()
+    zoom_reset_requested = pyqtSignal()
+    fullscreen_requested = pyqtSignal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+
+        self.setFixedHeight(46)
+        self.setMouseTracking(True)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(38, 0, 10, 0)
+        layout.setSpacing(6)
+
+        self._label = QLabel("Zoom", self)
+        label_font = QFont(self._label.font())
+        label_font.setPixelSize(12)
+        self._label.setFont(label_font)
+
+        self._minus_btn = ZoomToolButton("minus", "Zoom out (Ctrl+-)", self)
+        self._minus_btn.clicked.connect(self.zoom_out_requested.emit)
+
+        self._percent_btn = ZoomPercentButton(self)
+        self._percent_btn.clicked.connect(self.zoom_reset_requested.emit)
+
+        self._plus_btn = ZoomToolButton("plus", "Zoom in (Ctrl++)", self)
+        self._plus_btn.clicked.connect(self.zoom_in_requested.emit)
+
+        self._sep = QWidget(self)
+        self._sep.setFixedSize(1, 18)
+
+        self._fullscreen_btn = ZoomToolButton("fullscreen", "Toggle fullscreen (F11)", self)
+        self._fullscreen_btn.clicked.connect(self.fullscreen_requested.emit)
+
+        layout.addWidget(self._label, 1, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self._minus_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self._percent_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self._plus_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self._sep, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self._fullscreen_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def set_zoom_percent(self, percent: int) -> None:
+        self._percent_btn.set_percent(percent)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self._label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._sep.setStyleSheet(f"background-color: {theme.tab_separator.name()};")
+        self._minus_btn.set_theme(theme)
+        self._percent_btn.set_theme(theme)
+        self._plus_btn.set_theme(theme)
+        self._fullscreen_btn.set_theme(theme)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.toolbar_bg)
+        painter.drawRoundedRect(rect, 10.0, 10.0)
+
+        _draw_menu_icon(painter, "zoom", 20.0, self.height() / 2.0, self._theme.foreground)
+
+
+class DefaultBrowserButton(QAbstractButton):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._hovered = False
+
+        self.setFixedHeight(38)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Set Ember Browser as your system default web browser")
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        bg = QColor(self._theme.accent)
+        if self.isDown():
+            bg.setAlpha(72)
+        elif self._hovered:
+            bg.setAlpha(52)
+        else:
+            bg.setAlpha(30)
+
+        border = QColor(self._theme.accent)
+        border.setAlpha(150 if self._hovered else 110)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        painter.setPen(QPen(border, 1.0))
+        painter.setBrush(bg)
+        painter.drawRoundedRect(rect, 10.0, 10.0)
+
+        font = QFont(self.font())
+        font.setPixelSize(12)
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+
+        label = "Set as default browser?"
+        text_w = QFontMetrics(font).horizontalAdvance(label)
+        icon_d = 12.0
+        gap = 8.0
+        total_w = icon_d + gap + text_w
+        start_x = (self.width() - total_w) / 2.0
+        cy = self.height() / 2.0
+
+        _draw_globe_icon(painter, QPointF(start_x + icon_d / 2.0, cy), self._theme.accent, radius=6.0)
+
+        painter.setPen(self._theme.foreground)
+        painter.drawText(
+            QRectF(start_x + icon_d + gap, 0.0, float(text_w + 2), float(self.height())),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            label,
+        )
+
+
+class MenuSidebar(QWidget):
+    set_default_browser_requested = pyqtSignal()
+    new_tab_requested = pyqtSignal()
+    new_window_requested = pyqtSignal()
+    incognito_requested = pyqtSignal()
+    history_requested = pyqtSignal()
+    downloads_requested = pyqtSignal()
+    favourites_requested = pyqtSignal()
+    passwords_requested = pyqtSignal()
+    privacy_requested = pyqtSignal()
+    themes_requested = pyqtSignal()
+    search_engine_requested = pyqtSignal()
+    clear_data_requested = pyqtSignal()
+    zoom_out_requested = pyqtSignal()
+    zoom_in_requested = pyqtSignal()
+    zoom_reset_requested = pyqtSignal()
+    fullscreen_requested = pyqtSignal()
+    print_requested = pyqtSignal()
+    save_page_requested = pyqtSignal()
+    view_source_requested = pyqtSignal()
+    reload_requested = pyqtSignal()
+    quit_requested = pyqtSignal()
+    close_requested = pyqtSignal()
+
+    def __init__(self, corner_radius: int = 10, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._corner_radius = corner_radius
+        self._theme = LIGHT_THEME
+        self._section_labels: list[QLabel] = []
+        self._cards: list[MenuCard] = []
+        self._rows: list[MenuRowButton] = []
+        self._tiles: list[MenuQuickTile] = []
+
+        self.setFixedWidth(300)
+        self.setMouseTracking(True)
+
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(1, 1, 1, 1)
+        root_layout.setSpacing(0)
+
+        header = QWidget(self)
+        header.setFixedHeight(44)
+        header.setMouseTracking(True)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(14, 0, 10, 0)
+        header_layout.setSpacing(8)
+
+        self._title_label = QLabel("Menu", header)
+        title_font = QFont(self._title_label.font())
+        title_font.setPixelSize(14)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        self._title_label.setFont(title_font)
+
+        self._close_button = SidebarCloseButton("Close menu", header)
+        self._close_button.clicked.connect(self.close_requested.emit)
+
+        header_layout.addWidget(self._title_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        header_layout.addWidget(self._close_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._header_divider = QWidget(self)
+        self._header_divider.setFixedHeight(1)
+
+        self._scroll_area = QScrollArea(self)
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_area.setMouseTracking(True)
+
+        self._body = QWidget(self._scroll_area)
+        self._body.setMouseTracking(True)
+        body_layout = QVBoxLayout(self._body)
+        body_layout.setContentsMargins(10, 10, 10, 12)
+        body_layout.setSpacing(10)
+
+        # Quick action tiles (New tab, New window, Incognito)
+        tiles_layout = QHBoxLayout()
+        tiles_layout.setContentsMargins(0, 0, 0, 0)
+        tiles_layout.setSpacing(8)
+
+        new_tab_tile = MenuQuickTile("new_tab", "New tab", self._body)
+        new_tab_tile.clicked.connect(self.new_tab_requested.emit)
+        new_win_tile = MenuQuickTile("new_window", "New window", self._body)
+        new_win_tile.clicked.connect(self.new_window_requested.emit)
+        incognito_tile = MenuQuickTile("incognito", "Incognito", self._body)
+        incognito_tile.clicked.connect(self.incognito_requested.emit)
+
+        for tile in (new_tab_tile, new_win_tile, incognito_tile):
+            self._tiles.append(tile)
+            tiles_layout.addWidget(tile, 1)
+
+        body_layout.addLayout(tiles_layout)
+
+        self._default_browser_button = DefaultBrowserButton(self._body)
+        self._default_browser_button.clicked.connect(self.set_default_browser_requested.emit)
+        self._default_browser_button.setVisible(False)
+        body_layout.addWidget(self._default_browser_button)
+
+        # Section: Your Ember
+        body_layout.addWidget(self._make_section_label("Your Ember"))
+
+        ember_card = MenuCard(self._body)
+        self._cards.append(ember_card)
+        self._add_card_row(ember_card, "history", "History", shortcut="Ctrl+H", chevron=True, signal=self.history_requested)
+        self._add_card_row(ember_card, "downloads", "Downloads", shortcut="Ctrl+J", signal=self.downloads_requested)
+        self._add_card_row(ember_card, "favourites", "Favourites", chevron=True, signal=self.favourites_requested)
+        self._add_card_row(ember_card, "key", "Passwords", chevron=True, signal=self.passwords_requested)
+        self._privacy_row = self._add_card_row(
+            ember_card,
+            "shield",
+            "Tracker blocking",
+            shortcut="On",
+            chevron=True,
+            signal=self.privacy_requested,
+        )
+        self._themes_row = self._add_card_row(
+            ember_card,
+            "palette",
+            "Themes",
+            shortcut="Default",
+            chevron=True,
+            signal=self.themes_requested,
+        )
+        self._search_engine_row = self._add_card_row(
+            ember_card,
+            "zoom",
+            "Search engine",
+            shortcut="Google",
+            chevron=True,
+            signal=self.search_engine_requested,
+        )
+        self._add_card_row(ember_card, "trash", "Delete browsing data", shortcut="Ctrl+Shift+Del", signal=self.clear_data_requested)
+        body_layout.addWidget(ember_card)
+
+        # Section: Tools and actions
+        body_layout.addWidget(self._make_section_label("Tools and actions"))
+
+        self.zoom_card = MenuZoomCard(self._body)
+        self.zoom_card.zoom_out_requested.connect(self.zoom_out_requested.emit)
+        self.zoom_card.zoom_in_requested.connect(self.zoom_in_requested.emit)
+        self.zoom_card.zoom_reset_requested.connect(self.zoom_reset_requested.emit)
+        self.zoom_card.fullscreen_requested.connect(self.fullscreen_requested.emit)
+        body_layout.addWidget(self.zoom_card)
+
+        tools_card = MenuCard(self._body)
+        self._cards.append(tools_card)
+        self._add_card_row(tools_card, "print", "Print", shortcut="Ctrl+P", signal=self.print_requested)
+        self._add_card_row(tools_card, "save", "Save page", shortcut="Ctrl+S", signal=self.save_page_requested)
+        self._add_card_row(tools_card, "source", "View page source", shortcut="Ctrl+U", signal=self.view_source_requested)
+        self._add_card_row(tools_card, "refresh", "Reload page", shortcut="Ctrl+R", signal=self.reload_requested)
+        self._add_card_row(tools_card, "exit", "Exit", shortcut="Ctrl+Q", signal=self.quit_requested)
+        body_layout.addWidget(tools_card)
+
+        body_layout.addStretch(1)
+        self._scroll_area.setWidget(self._body)
+
+        root_layout.addWidget(header)
+        root_layout.addWidget(self._header_divider)
+        root_layout.addWidget(self._scroll_area, 1)
+
+    def _make_section_label(self, text: str) -> QLabel:
+        label = QLabel(text, self._body)
+        font = QFont(label.font())
+        font.setPixelSize(13)
+        font.setWeight(QFont.Weight.DemiBold)
+        label.setFont(font)
+        label.setContentsMargins(4, 4, 0, 0)
+        self._section_labels.append(label)
+        return label
+
+    def _add_card_row(
+        self,
+        card: MenuCard,
+        icon_kind: str,
+        label: str,
+        shortcut: str = "",
+        chevron: bool = False,
+        signal=None,
+    ) -> MenuRowButton:
+        row = MenuRowButton(icon_kind, label, shortcut=shortcut, chevron=chevron, parent=card)
+        if signal is not None:
+            row.clicked.connect(signal.emit)
+        self._rows.append(row)
+        card.card_layout.addWidget(row)
+        return row
+
+    def set_zoom_percent(self, percent: int) -> None:
+        self.zoom_card.set_zoom_percent(percent)
+
+    def set_tracker_blocking_status(self, enabled: bool) -> None:
+        self._privacy_row.set_shortcut("On" if enabled else "Off")
+
+    def set_theme_name(self, name: str) -> None:
+        self._themes_row.set_shortcut(name)
+
+    def set_search_engine_name(self, name: str) -> None:
+        self._search_engine_row.set_shortcut(name)
+
+    def set_is_default_browser(self, is_default: bool) -> None:
+        self._default_browser_button.setVisible(not is_default)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self._title_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._close_button.set_theme(theme)
+        self._header_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
+        self._default_browser_button.set_theme(theme)
+        for label in self._section_labels:
+            label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        for tile in self._tiles:
+            tile.set_theme(theme)
+        for card in self._cards:
+            card.set_theme(theme)
+        for row in self._rows:
+            row.set_theme(theme)
+        self.zoom_card.set_theme(theme)
+
+        self._scroll_area.viewport().setStyleSheet("background: transparent;")
+        self._body.setStyleSheet("background: transparent;")
+        handle_color = theme.tab_separator.name()
+        self._scroll_area.setStyleSheet(
+            f"""
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 8px;
+                margin: 4px 2px 4px 0px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {handle_color};
+                border-radius: 3px;
+                min-height: 24px;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+            """
+        )
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        radius = float(self._corner_radius)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.background)
+        painter.drawRoundedRect(rect, radius, radius)
+
+
+class MiniIconButton(QAbstractButton):
+    def __init__(self, kind: str, tooltip: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._kind = kind
+        self._theme = LIGHT_THEME
+        self._hovered = False
+        self._restore_kind = kind
+        self._restore_tooltip = tooltip
+
+        self._flash_timer = QTimer(self)
+        self._flash_timer.setSingleShot(True)
+        self._flash_timer.timeout.connect(self._restore_after_flash)
+
+        self.setFixedSize(24, 24)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(tooltip)
+
+    def set_kind(self, kind: str, tooltip: str | None = None) -> None:
+        self._kind = kind
+        if tooltip is not None:
+            self.setToolTip(tooltip)
+        self.update()
+
+    def flash_copied(self, original_tooltip: str) -> None:
+        self._restore_kind = "copy"
+        self._restore_tooltip = original_tooltip
+        self.set_kind("check", "Copied")
+        self._flash_timer.start(1200)
+
+    def _restore_after_flash(self) -> None:
+        self.set_kind(self._restore_kind, self._restore_tooltip)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self.isDown():
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.button_pressed)
+            painter.drawEllipse(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+        elif self._hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.button_hover)
+            painter.drawEllipse(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+
+        fg = self._theme.accent if self._kind == "check" else (
+            self._theme.foreground if self._hovered else self._theme.muted_foreground
+        )
+        pen = QPen(fg, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+
+        if self._kind == "eye":
+            eye = QPainterPath()
+            eye.moveTo(cx - 5.5, cy)
+            eye.quadTo(cx, cy - 4.4, cx + 5.5, cy)
+            eye.quadTo(cx, cy + 4.4, cx - 5.5, cy)
+            painter.drawPath(eye)
+            painter.drawEllipse(QPointF(cx, cy), 1.6, 1.6)
+        elif self._kind == "eye_off":
+            eye = QPainterPath()
+            eye.moveTo(cx - 5.5, cy)
+            eye.quadTo(cx, cy - 4.4, cx + 5.5, cy)
+            eye.quadTo(cx, cy + 4.4, cx - 5.5, cy)
+            painter.drawPath(eye)
+            painter.drawLine(QPointF(cx - 4.5, cy + 4.5), QPointF(cx + 4.5, cy - 4.5))
+        elif self._kind == "copy":
+            painter.drawRoundedRect(QRectF(cx - 2.2, cy - 4.6, 6.4, 7.2), 1.2, 1.2)
+            back = QPainterPath()
+            back.moveTo(cx - 2.2, cy - 2.4)
+            back.lineTo(cx - 4.2, cy - 2.4)
+            back.lineTo(cx - 4.2, cy + 4.8)
+            back.lineTo(cx + 2.0, cy + 4.8)
+            back.lineTo(cx + 2.0, cy + 2.6)
+            painter.drawPath(back)
+        elif self._kind == "check":
+            path = QPainterPath()
+            path.moveTo(cx - 4.2, cy + 0.2)
+            path.lineTo(cx - 1.2, cy + 3.2)
+            path.lineTo(cx + 4.5, cy - 3.0)
+            painter.drawPath(path)
+        elif self._kind == "close":
+            d = 3.3
+            painter.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
+            painter.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
+
+
+class SavePasswordDialog(QDialog):
+    def __init__(
+        self,
+        site: str,
+        username: str,
+        password: str,
+        is_update: bool,
+        theme: ThemeColors,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._theme = theme
+        self._password_visible = False
+
+        self.setModal(True)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedWidth(360)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 18)
+        layout.setSpacing(10)
+
+        title = QLabel("Update saved password?" if is_update else "Save password?", self)
+        title_font = QFont(title.font())
+        title_font.setPixelSize(15)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        title.setFont(title_font)
+        title.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+
+        site_label = QLabel(site, self)
+        site_font = QFont(site_label.font())
+        site_font.setPixelSize(12)
+        site_label.setFont(site_font)
+        site_label.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
+
+        field_style = (
+            f"QLineEdit {{"
+            f"  background-color: {theme.toolbar_bg.name()};"
+            f"  color: {theme.foreground.name()};"
+            f"  border: 1px solid {theme.tab_separator.name()};"
+            f"  border-radius: 8px;"
+            f"  padding: 7px 10px;"
+            f"  font-size: 12px;"
+            f"}}"
+            f"QLineEdit:focus {{"
+            f"  border: 1px solid {theme.accent.name()};"
+            f"}}"
+        )
+
+        user_caption = QLabel("Email, phone, or username", self)
+        user_caption.setStyleSheet(f"color: {theme.muted_foreground.name()}; font-size: 11px; background: transparent;")
+
+        self.username_edit = QLineEdit(username, self)
+        self.username_edit.setPlaceholderText("Email, phone, or username")
+        self.username_edit.setStyleSheet(field_style)
+
+        pw_caption = QLabel("Password", self)
+        pw_caption.setStyleSheet(f"color: {theme.muted_foreground.name()}; font-size: 11px; background: transparent;")
+
+        pw_row = QHBoxLayout()
+        pw_row.setContentsMargins(0, 0, 0, 0)
+        pw_row.setSpacing(6)
+
+        self.password_edit = QLineEdit(password, self)
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_edit.setStyleSheet(field_style)
+
+        self._eye_btn = MiniIconButton("eye", "Show password", self)
+        self._eye_btn.set_theme(theme)
+        self._eye_btn.clicked.connect(self._toggle_password_visibility)
+
+        pw_row.addWidget(self.password_edit, 1)
+        pw_row.addWidget(self._eye_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        buttons_layout = QHBoxLayout()
+        buttons_layout.setContentsMargins(0, 8, 0, 0)
+        buttons_layout.setSpacing(8)
+        buttons_layout.addStretch(1)
+
+        cancel_btn = QPushButton("Not now", self)
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setAutoDefault(False)
+        cancel_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {theme.toolbar_bg.name()};
+                color: {theme.foreground.name()};
+                border: 1px solid {theme.tab_separator.name()};
+                border-radius: 8px;
+                padding: 7px 16px;
+                font-size: 12px;
+                font-weight: 500;
+            }}
+            QPushButton:hover {{
+                background-color: {theme.search_hover_bg.name()};
+            }}
+            QPushButton:pressed {{
+                background-color: {theme.tab_divider.name()};
+            }}
+            """
+        )
+        cancel_btn.clicked.connect(self.reject)
+
+        save_btn = QPushButton("Update" if is_update else "Save", self)
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.setDefault(True)
+        save_btn.setAutoDefault(True)
+        save_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {theme.accent.name()};
+                color: #ffffff;
+                border: none;
+                border-radius: 8px;
+                padding: 7px 18px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background-color: {theme.accent.darker(110).name()};
+            }}
+            QPushButton:pressed {{
+                background-color: {theme.accent.darker(125).name()};
+            }}
+            """
+        )
+        save_btn.clicked.connect(self.accept)
+
+        buttons_layout.addWidget(cancel_btn)
+        buttons_layout.addWidget(save_btn)
+
+        layout.addWidget(title)
+        layout.addWidget(site_label)
+        layout.addWidget(user_caption)
+        layout.addWidget(self.username_edit)
+        layout.addWidget(pw_caption)
+        layout.addLayout(pw_row)
+        layout.addLayout(buttons_layout)
+
+        save_btn.setFocus()
+
+    def _toggle_password_visibility(self) -> None:
+        self._password_visible = not self._password_visible
+        if self._password_visible:
+            self.password_edit.setEchoMode(QLineEdit.EchoMode.Normal)
+            self._eye_btn.set_kind("eye_off", "Hide password")
+        else:
+            self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+            self._eye_btn.set_kind("eye", "Show password")
+
+    def credentials(self) -> tuple[str, str]:
+        return self.username_edit.text().strip(), self.password_edit.text()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        painter.setPen(QPen(self._theme.border, 1.0))
+        painter.setBrush(self._theme.background)
+        painter.drawRoundedRect(rect, 15.0, 15.0)
+
+
+class _SiteFaviconWidget(QWidget):
+    def __init__(self, icon: QIcon | None, theme: ThemeColors, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._icon = icon
+        self._theme = theme
+        self.setFixedSize(18, 18)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self._icon is not None and not self._icon.isNull():
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            self._icon.paint(painter, QRect(1, 1, 16, 16), Qt.AlignmentFlag.AlignCenter)
+        else:
+            _draw_globe_icon(painter, QPointF(9.0, 9.0), self._theme.muted_foreground, radius=6.0)
+
+
+class PasswordRowWidget(QWidget):
+    open_requested = pyqtSignal(str)
+    remove_requested = pyqtSignal(str)
+
+    def __init__(self, entry: PasswordEntry, theme: ThemeColors, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._entry = entry
+        self._icon = _base64_to_icon(entry.icon_data)
+        self._theme = theme
+        self._revealed = False
+
+        self.setMouseTracking(True)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 8, 8, 8)
+        root.setSpacing(4)
+
+        # Header row: favicon + site domain + delete button
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(8)
+
+        self._icon_holder = _SiteFaviconWidget(self._icon, theme, self)
+
+        self._site_label = QLabel(entry.site, self)
+        self._site_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._site_label.setToolTip(entry.url)
+        site_font = QFont(self._site_label.font())
+        site_font.setPixelSize(13)
+        site_font.setWeight(QFont.Weight.DemiBold)
+        self._site_label.setFont(site_font)
+        self._site_label.installEventFilter(self)
+
+        self._delete_btn = MiniIconButton("close", "Delete saved password", self)
+        self._delete_btn.clicked.connect(lambda: self.remove_requested.emit(self._entry.id))
+
+        top_row.addWidget(self._icon_holder, 0, Qt.AlignmentFlag.AlignVCenter)
+        top_row.addWidget(self._site_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        top_row.addWidget(self._delete_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        # Username / Email / Phone row
+        user_row = QHBoxLayout()
+        user_row.setContentsMargins(26, 0, 0, 0)
+        user_row.setSpacing(4)
+
+        user_display = entry.username or "(no username)"
+        self._user_label = QLabel(user_display, self)
+        self._user_label.setToolTip(entry.username)
+        user_font = QFont(self._user_label.font())
+        user_font.setPixelSize(12)
+        self._user_label.setFont(user_font)
+
+        self._copy_user_btn = MiniIconButton("copy", "Copy username", self)
+        self._copy_user_btn.setVisible(bool(entry.username))
+        self._copy_user_btn.clicked.connect(lambda: self._copy_value(entry.username, self._copy_user_btn, "Copy username"))
+
+        user_row.addWidget(self._user_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        user_row.addWidget(self._copy_user_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        # Password row
+        pw_row = QHBoxLayout()
+        pw_row.setContentsMargins(26, 0, 0, 0)
+        pw_row.setSpacing(4)
+
+        self._pw_label = QLabel(self._masked_password(), self)
+        pw_font = QFont(self._pw_label.font())
+        pw_font.setPixelSize(12)
+        self._pw_label.setFont(pw_font)
+
+        self._eye_btn = MiniIconButton("eye", "Show password", self)
+        self._eye_btn.clicked.connect(self._toggle_reveal)
+
+        self._copy_pw_btn = MiniIconButton("copy", "Copy password", self)
+        self._copy_pw_btn.clicked.connect(lambda: self._copy_value(entry.password, self._copy_pw_btn, "Copy password"))
+
+        pw_row.addWidget(self._pw_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        pw_row.addWidget(self._eye_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        pw_row.addWidget(self._copy_pw_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        root.addLayout(top_row)
+        root.addLayout(user_row)
+        root.addLayout(pw_row)
+
+        self.set_theme(theme)
+
+    def _masked_password(self) -> str:
+        return "•" * max(8, min(14, len(self._entry.password)))
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self._site_label and event.type() == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+            if event.button() == Qt.MouseButton.LeftButton:
+                self.open_requested.emit(self._entry.url)
+                return True
+        return super().eventFilter(watched, event)
+
+    def _toggle_reveal(self) -> None:
+        self._revealed = not self._revealed
+        if self._revealed:
+            self._pw_label.setText(self._entry.password)
+            self._eye_btn.set_kind("eye_off", "Hide password")
+        else:
+            self._pw_label.setText(self._masked_password())
+            self._eye_btn.set_kind("eye", "Show password")
+
+    def _copy_value(self, value: str, button: MiniIconButton, original_tooltip: str) -> None:
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(value)
+        button.flash_copied(original_tooltip)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self._site_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        user_color = theme.foreground.name() if self._entry.username else theme.muted_foreground.name()
+        self._user_label.setStyleSheet(f"color: {user_color}; background: transparent;")
+        self._pw_label.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
+        self._delete_btn.set_theme(theme)
+        self._copy_user_btn.set_theme(theme)
+        self._eye_btn.set_theme(theme)
+        self._copy_pw_btn.set_theme(theme)
+        self._icon_holder.set_theme(theme)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.toolbar_bg)
+        painter.drawRoundedRect(rect, 10.0, 10.0)
+
+
+class PasswordsSidebar(QWidget):
+    open_requested = pyqtSignal(str)
+    close_requested = pyqtSignal()
+
+    def __init__(self, store: PasswordsStore, corner_radius: int = 10, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._store = store
+        self._corner_radius = corner_radius
+        self._theme = LIGHT_THEME
+        self._dirty = True
+
+        self.setFixedWidth(280)
+        self.setMouseTracking(True)
+
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(1, 1, 1, 1)
+        root_layout.setSpacing(0)
+
+        header = QWidget(self)
+        header.setFixedHeight(44)
+        header.setMouseTracking(True)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(14, 0, 10, 0)
+        header_layout.setSpacing(8)
+
+        self._title_label = QLabel("Passwords", header)
+        title_font = QFont(self._title_label.font())
+        title_font.setPixelSize(14)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        self._title_label.setFont(title_font)
+
+        self._close_button = SidebarCloseButton("Close passwords", header)
+        self._close_button.clicked.connect(self.close_requested.emit)
+
+        header_layout.addWidget(self._title_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        header_layout.addWidget(self._close_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._header_divider = QWidget(self)
+        self._header_divider.setFixedHeight(1)
+
+        self._scroll_area = QScrollArea(self)
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_area.setMouseTracking(True)
+
+        self._list_container = QWidget(self._scroll_area)
+        self._list_container.setMouseTracking(True)
+        self._list_layout = QVBoxLayout(self._list_container)
+        self._list_layout.setContentsMargins(8, 8, 8, 8)
+        self._list_layout.setSpacing(8)
+        self._scroll_area.setWidget(self._list_container)
+
+        root_layout.addWidget(header)
+        root_layout.addWidget(self._header_divider)
+        root_layout.addWidget(self._scroll_area, 1)
+
+        self._store.changed.connect(self._mark_dirty_or_refresh)
+
+    def _mark_dirty_or_refresh(self) -> None:
+        if self.isVisible():
+            self._dirty = False
+            self.refresh()
+        else:
+            self._dirty = True
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._dirty:
+            self._dirty = False
+            self.refresh()
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self._title_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._close_button.set_theme(theme)
+        self._header_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
+        self._scroll_area.viewport().setStyleSheet("background: transparent;")
+        self._list_container.setStyleSheet("background: transparent;")
+        handle_color = theme.tab_separator.name()
+        self._scroll_area.setStyleSheet(
+            f"""
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 8px;
+                margin: 4px 2px 4px 0px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {handle_color};
+                border-radius: 3px;
+                min-height: 24px;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+            """
+        )
+        self._mark_dirty_or_refresh()
+        self.update()
+
+    def refresh(self) -> None:
+        self._dirty = False
+        while self._list_layout.count():
+            item = self._list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        entries = self._store.entries()
+        if not entries:
+            empty_label = QLabel(
+                "No saved passwords yet.\nSign in on a website to save your login details here.",
+                self._list_container,
+            )
+            empty_label.setWordWrap(True)
+            empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty_label.setStyleSheet(
+                f"color: {self._theme.muted_foreground.name()}; font-size: 12px; padding: 24px 12px; background: transparent;"
+            )
+            self._list_layout.addStretch(1)
+            self._list_layout.addWidget(empty_label)
+            self._list_layout.addStretch(2)
+            return
+
+        for entry in entries:
+            row = PasswordRowWidget(entry, self._theme, self._list_container)
+            row.open_requested.connect(self.open_requested.emit)
+            row.remove_requested.connect(self._store.remove)
+            self._list_layout.addWidget(row)
+        self._list_layout.addStretch(1)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        radius = float(self._corner_radius)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.background)
+        painter.drawRoundedRect(rect, radius, radius)
+
+
+class ToggleSwitch(QAbstractButton):
+    def __init__(self, checked: bool = True, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self.setCheckable(True)
+        self.setChecked(checked)
+        self.setFixedSize(38, 22)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def sizeHint(self) -> QSize:
+        return QSize(38, 22)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if not self.isEnabled():
+            track = self._theme.tab_divider
+        elif self.isChecked():
+            track = self._theme.accent
+        else:
+            track = self._theme.tab_separator
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(track)
+        painter.drawRoundedRect(QRectF(0.0, 0.0, self.width(), self.height()), 11.0, 11.0)
+
+        knob_d = 16.0
+        knob_x = (self.width() - knob_d - 3.0) if self.isChecked() else 3.0
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawEllipse(QRectF(knob_x, 3.0, knob_d, knob_d))
+
+
+class PrivacySidebar(QWidget):
+    global_toggled = pyqtSignal(bool)
+    site_toggled = pyqtSignal(str, bool)  # host, protect_site
+    close_requested = pyqtSignal()
+
+    def __init__(self, blocker: TrackerBlocker, corner_radius: int = 10, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._blocker = blocker
+        self._corner_radius = corner_radius
+        self._theme = LIGHT_THEME
+        self._current_host = ""
+        self._current_blocked: dict[tuple[str, str], int] = {}
+
+        self.setFixedWidth(280)
+        self.setMouseTracking(True)
+
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(1, 1, 1, 1)
+        root_layout.setSpacing(0)
+
+        header = QWidget(self)
+        header.setFixedHeight(44)
+        header.setMouseTracking(True)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(14, 0, 10, 0)
+        header_layout.setSpacing(8)
+
+        self._title_label = QLabel("Tracker Blocking", header)
+        title_font = QFont(self._title_label.font())
+        title_font.setPixelSize(14)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        self._title_label.setFont(title_font)
+
+        self._close_button = SidebarCloseButton("Close tracker blocking", header)
+        self._close_button.clicked.connect(self.close_requested.emit)
+
+        header_layout.addWidget(self._title_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        header_layout.addWidget(self._close_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._header_divider = QWidget(self)
+        self._header_divider.setFixedHeight(1)
+
+        self._scroll_area = QScrollArea(self)
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_area.setMouseTracking(True)
+
+        self._body = QWidget(self._scroll_area)
+        self._body.setMouseTracking(True)
+        body_layout = QVBoxLayout(self._body)
+        body_layout.setContentsMargins(10, 10, 10, 12)
+        body_layout.setSpacing(10)
+
+        # Global protection card
+        self._global_card = MenuCard(self._body)
+        self._global_card.card_layout.setContentsMargins(12, 10, 12, 10)
+        self._global_card.card_layout.setSpacing(6)
+
+        global_top = QHBoxLayout()
+        global_top.setContentsMargins(0, 0, 0, 0)
+        global_top.setSpacing(8)
+
+        self._global_label = QLabel("Block trackers", self._global_card)
+        gl_font = QFont(self._global_label.font())
+        gl_font.setPixelSize(13)
+        gl_font.setWeight(QFont.Weight.DemiBold)
+        self._global_label.setFont(gl_font)
+
+        self._global_switch = ToggleSwitch(self._blocker.is_enabled(), self._global_card)
+        self._global_switch.clicked.connect(self._on_global_clicked)
+
+        global_top.addWidget(self._global_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        global_top.addWidget(self._global_switch, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._global_desc = QLabel(
+            "Blocks ad, analytics, social, and fingerprinting trackers and sends Sec-GPC & DNT headers.",
+            self._global_card,
+        )
+        self._global_desc.setWordWrap(True)
+        desc_font = QFont(self._global_desc.font())
+        desc_font.setPixelSize(11)
+        self._global_desc.setFont(desc_font)
+
+        self._total_label = QLabel("", self._global_card)
+        total_font = QFont(self._total_label.font())
+        total_font.setPixelSize(11)
+        total_font.setWeight(QFont.Weight.DemiBold)
+        self._total_label.setFont(total_font)
+
+        self._global_card.card_layout.addLayout(global_top)
+        self._global_card.card_layout.addWidget(self._global_desc)
+        self._global_card.card_layout.addWidget(self._total_label)
+
+        # Current site card
+        self._site_card = MenuCard(self._body)
+        self._site_card.card_layout.setContentsMargins(12, 10, 12, 10)
+        self._site_card.card_layout.setSpacing(6)
+
+        site_top = QHBoxLayout()
+        site_top.setContentsMargins(0, 0, 0, 0)
+        site_top.setSpacing(8)
+
+        self._site_name_label = QLabel("Current site", self._site_card)
+        sn_font = QFont(self._site_name_label.font())
+        sn_font.setPixelSize(13)
+        sn_font.setWeight(QFont.Weight.DemiBold)
+        self._site_name_label.setFont(sn_font)
+
+        self._site_switch = ToggleSwitch(True, self._site_card)
+        self._site_switch.clicked.connect(self._on_site_clicked)
+
+        site_top.addWidget(self._site_name_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        site_top.addWidget(self._site_switch, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._site_count_label = QLabel("0 trackers blocked on this page", self._site_card)
+        sc_font = QFont(self._site_count_label.font())
+        sc_font.setPixelSize(11)
+        self._site_count_label.setFont(sc_font)
+
+        self._site_card.card_layout.addLayout(site_top)
+        self._site_card.card_layout.addWidget(self._site_count_label)
+
+        # Blocked trackers section
+        self._blocked_heading = QLabel("Blocked on this page", self._body)
+        bh_font = QFont(self._blocked_heading.font())
+        bh_font.setPixelSize(12)
+        bh_font.setWeight(QFont.Weight.DemiBold)
+        self._blocked_heading.setFont(bh_font)
+        self._blocked_heading.setContentsMargins(4, 2, 0, 0)
+
+        self._blocked_list_card = MenuCard(self._body)
+        self._blocked_list_card.card_layout.setContentsMargins(10, 8, 10, 8)
+        self._blocked_list_card.card_layout.setSpacing(6)
+
+        body_layout.addWidget(self._global_card)
+        body_layout.addWidget(self._site_card)
+        body_layout.addWidget(self._blocked_heading)
+        body_layout.addWidget(self._blocked_list_card)
+        body_layout.addStretch(1)
+
+        self._scroll_area.setWidget(self._body)
+
+        root_layout.addWidget(header)
+        root_layout.addWidget(self._header_divider)
+        root_layout.addWidget(self._scroll_area, 1)
+
+        self.refresh_state("", {})
+
+    def _on_global_clicked(self) -> None:
+        self.global_toggled.emit(self._global_switch.isChecked())
+
+    def _on_site_clicked(self) -> None:
+        if self._current_host:
+            self.site_toggled.emit(self._current_host, self._site_switch.isChecked())
+
+    def refresh_state(self, host: str, blocked_counts: dict[tuple[str, str], int]) -> None:
+        self._current_host = host
+        self._current_blocked = dict(blocked_counts)
+
+        global_on = self._blocker.is_enabled()
+        self._global_switch.setChecked(global_on)
+
+        total = self._blocker.total_blocked()
+        self._total_label.setText(f"{total:,} total tracker{'s' if total != 1 else ''} blocked")
+
+        has_host = bool(host)
+        self._site_card.setVisible(has_host)
+        if has_host:
+            self._site_name_label.setText(host)
+            site_protected = global_on and not self._blocker.is_site_allowed(host)
+            self._site_switch.setEnabled(global_on)
+            self._site_switch.setChecked(site_protected)
+            page_total = sum(blocked_counts.values())
+            if not global_on:
+                self._site_count_label.setText("Tracker blocking is turned off")
+            elif not site_protected:
+                self._site_count_label.setText("Paused on this site")
+            else:
+                self._site_count_label.setText(
+                    f"{page_total} tracker{'s' if page_total != 1 else ''} blocked on this page"
+                )
+
+        while self._blocked_list_card.card_layout.count():
+            item = self._blocked_list_card.card_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        if not blocked_counts:
+            empty = QLabel("No trackers blocked on this page yet.", self._blocked_list_card)
+            empty.setWordWrap(True)
+            empty.setStyleSheet(
+                f"color: {self._theme.muted_foreground.name()}; font-size: 11px; padding: 6px 2px; background: transparent;"
+            )
+            self._blocked_list_card.card_layout.addWidget(empty)
+            return
+
+        sorted_items = sorted(blocked_counts.items(), key=lambda kv: (-kv[1], kv[0][0]))
+        for (blocked_host, category), count in sorted_items[:30]:
+            row = QWidget(self._blocked_list_card)
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(2, 2, 2, 2)
+            row_layout.setSpacing(6)
+
+            host_lbl = QLabel(blocked_host, row)
+            host_lbl.setToolTip(f"{blocked_host} ({category})")
+            host_lbl.setStyleSheet(
+                f"color: {self._theme.foreground.name()}; font-size: 11px; background: transparent;"
+            )
+            meta_text = f"{category} ×{count}" if count > 1 else category
+            meta_lbl = QLabel(meta_text, row)
+            meta_lbl.setStyleSheet(
+                f"color: {self._theme.muted_foreground.name()}; font-size: 10px; background: transparent;"
+            )
+
+            row_layout.addWidget(host_lbl, 1)
+            row_layout.addWidget(meta_lbl, 0)
+            self._blocked_list_card.card_layout.addWidget(row)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self._title_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._close_button.set_theme(theme)
+        self._header_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
+        self._global_card.set_theme(theme)
+        self._site_card.set_theme(theme)
+        self._blocked_list_card.set_theme(theme)
+        self._global_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._global_desc.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
+        self._total_label.setStyleSheet(f"color: {theme.accent.name()}; background: transparent;")
+        self._site_name_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._site_count_label.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
+        self._blocked_heading.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._global_switch.set_theme(theme)
+        self._site_switch.set_theme(theme)
+        self._scroll_area.viewport().setStyleSheet("background: transparent;")
+        self._body.setStyleSheet("background: transparent;")
+        handle_color = theme.tab_separator.name()
+        self._scroll_area.setStyleSheet(
+            f"""
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 8px;
+                margin: 4px 2px 4px 0px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {handle_color};
+                border-radius: 3px;
+                min-height: 24px;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+            """
+        )
+        self.refresh_state(self._current_host, self._current_blocked)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        radius = float(self._corner_radius)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.background)
+        painter.drawRoundedRect(rect, radius, radius)
+
+
+class ThemePresetCard(QAbstractButton):
+    def __init__(self, preset: ThemePreset, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._preset = preset
+        self._theme = LIGHT_THEME
+        self._dark_mode = False
+        self._selected = False
+        self._hovered = False
+
+        self.setFixedHeight(62)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def preset_key(self) -> str:
+        return self._preset.key
+
+    def set_state(self, theme: ThemeColors, dark_mode: bool, selected: bool) -> None:
+        self._theme = theme
+        self._dark_mode = dark_mode
+        self._selected = selected
+        self.update()
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self.isDown():
+            bg = self._theme.button_pressed
+        elif self._hovered:
+            bg = self._theme.search_hover_bg
+        else:
+            bg = self._theme.toolbar_bg
+
+        border_color = self._theme.accent if self._selected else self._theme.tab_divider
+        border_width = 1.6 if self._selected else 1.0
+        inset = border_width / 2.0
+        rect = QRectF(inset, inset, self.width() - border_width, self.height() - border_width)
+        painter.setPen(QPen(border_color, border_width))
+        painter.setBrush(bg)
+        painter.drawRoundedRect(rect, 10.0, 10.0)
+
+        # Mini browser preview swatch showing this preset's active light/dark tones
+        preview = self._preset.dark if self._dark_mode else self._preset.light
+        swatch = QRectF(10.0, 12.0, 54.0, 38.0)
+
+        swatch_clip = QPainterPath()
+        swatch_clip.addRoundedRect(swatch, 6.0, 6.0)
+        painter.save()
+        painter.setClipPath(swatch_clip)
+
+        # Title bar strip
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(preview.background)
+        painter.drawRect(swatch)
+
+        # Elevated toolbar + active tab
+        toolbar_top = swatch.top() + 13.0
+        painter.setBrush(preview.toolbar_bg)
+        painter.drawRect(QRectF(swatch.left(), toolbar_top, swatch.width(), swatch.bottom() - toolbar_top))
+        painter.drawRoundedRect(QRectF(swatch.left() + 6.0, swatch.top() + 4.0, 22.0, 12.0), 3.0, 3.0)
+
+        # Mini pill search bar + accent dot
+        painter.setBrush(preview.search_bg)
+        painter.drawRoundedRect(QRectF(swatch.left() + 6.0, toolbar_top + 6.0, swatch.width() - 12.0, 9.0), 4.5, 4.5)
+        painter.setBrush(preview.accent)
+        painter.drawEllipse(QPointF(swatch.right() - 10.5, toolbar_top + 10.5), 2.5, 2.5)
+        painter.restore()
+
+        painter.setPen(QPen(preview.border, 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(swatch, 6.0, 6.0)
+
+        # Text column
+        text_left = 74.0
+        text_right = float(self.width()) - (34.0 if self._selected else 12.0)
+        text_width = max(0, int(text_right - text_left))
+        if text_width > 0:
+            name_font = QFont(self.font())
+            name_font.setPixelSize(13)
+            name_font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(name_font)
+            name_elided = QFontMetrics(name_font).elidedText(
+                self._preset.name, Qt.TextElideMode.ElideRight, text_width
+            )
+            painter.setPen(self._theme.foreground)
+            painter.drawText(
+                QRectF(text_left, 13.0, float(text_width), 18.0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                name_elided,
+            )
+
+            desc_font = QFont(self.font())
+            desc_font.setPixelSize(11)
+            painter.setFont(desc_font)
+            desc_elided = QFontMetrics(desc_font).elidedText(
+                self._preset.description, Qt.TextElideMode.ElideRight, text_width
+            )
+            painter.setPen(self._theme.muted_foreground)
+            painter.drawText(
+                QRectF(text_left, 32.0, float(text_width), 16.0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                desc_elided,
+            )
+
+        if self._selected:
+            cx = float(self.width()) - 20.0
+            cy = self.height() / 2.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.accent)
+            painter.drawEllipse(QPointF(cx, cy), 9.0, 9.0)
+
+            check_pen = QPen(QColor("#ffffff"), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(check_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            check = QPainterPath()
+            check.moveTo(cx - 3.6, cy + 0.2)
+            check.lineTo(cx - 1.0, cy + 2.8)
+            check.lineTo(cx + 3.8, cy - 2.6)
+            painter.drawPath(check)
+
+
+class ThemesSidebar(QWidget):
+    theme_selected = pyqtSignal(str)
+    close_requested = pyqtSignal()
+
+    def __init__(self, store: ThemeStore, corner_radius: int = 10, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._store = store
+        self._corner_radius = corner_radius
+        self._theme = LIGHT_THEME
+        self._dark_mode = False
+        self._cards: list[ThemePresetCard] = []
+
+        self.setFixedWidth(280)
+        self.setMouseTracking(True)
+
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(1, 1, 1, 1)
+        root_layout.setSpacing(0)
+
+        header = QWidget(self)
+        header.setFixedHeight(44)
+        header.setMouseTracking(True)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(14, 0, 10, 0)
+        header_layout.setSpacing(8)
+
+        self._title_label = QLabel("Themes", header)
+        title_font = QFont(self._title_label.font())
+        title_font.setPixelSize(14)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        self._title_label.setFont(title_font)
+
+        self._mode_label = QLabel("System Light", header)
+        mode_font = QFont(self._mode_label.font())
+        mode_font.setPixelSize(11)
+        self._mode_label.setFont(mode_font)
+
+        self._close_button = SidebarCloseButton("Close themes", header)
+        self._close_button.clicked.connect(self.close_requested.emit)
+
+        header_layout.addWidget(self._title_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        header_layout.addWidget(self._mode_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        header_layout.addWidget(self._close_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._header_divider = QWidget(self)
+        self._header_divider.setFixedHeight(1)
+
+        self._scroll_area = QScrollArea(self)
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_area.setMouseTracking(True)
+
+        self._list_container = QWidget(self._scroll_area)
+        self._list_container.setMouseTracking(True)
+        list_layout = QVBoxLayout(self._list_container)
+        list_layout.setContentsMargins(10, 10, 10, 12)
+        list_layout.setSpacing(8)
+
+        self._hint_label = QLabel(
+            "Themes automatically adapt to your system's light or dark appearance.",
+            self._list_container,
+        )
+        self._hint_label.setWordWrap(True)
+        hint_font = QFont(self._hint_label.font())
+        hint_font.setPixelSize(11)
+        self._hint_label.setFont(hint_font)
+        self._hint_label.setContentsMargins(2, 0, 2, 4)
+        list_layout.addWidget(self._hint_label)
+
+        for preset in THEME_PRESETS:
+            card = ThemePresetCard(preset, self._list_container)
+            card.clicked.connect(lambda _checked=False, k=preset.key: self.theme_selected.emit(k))
+            self._cards.append(card)
+            list_layout.addWidget(card)
+        list_layout.addStretch(1)
+
+        self._scroll_area.setWidget(self._list_container)
+
+        root_layout.addWidget(header)
+        root_layout.addWidget(self._header_divider)
+        root_layout.addWidget(self._scroll_area, 1)
+
+    def set_theme(self, theme: ThemeColors, dark_mode: bool) -> None:
+        self._theme = theme
+        self._dark_mode = dark_mode
+        selected_key = self._store.preset_key()
+
+        self._title_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._mode_label.setText("System Dark" if dark_mode else "System Light")
+        self._mode_label.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
+        self._hint_label.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
+        self._close_button.set_theme(theme)
+        self._header_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
+        self._scroll_area.viewport().setStyleSheet("background: transparent;")
+        self._list_container.setStyleSheet("background: transparent;")
+        handle_color = theme.tab_separator.name()
+        self._scroll_area.setStyleSheet(
+            f"""
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 8px;
+                margin: 4px 2px 4px 0px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {handle_color};
+                border-radius: 3px;
+                min-height: 24px;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+            """
+        )
+        for card in self._cards:
+            card.set_state(theme, dark_mode, card.preset_key() == selected_key)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        radius = float(self._corner_radius)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.background)
+        painter.drawRoundedRect(rect, radius, radius)
+
+
+class ShortcutIconButton(QAbstractButton):
+    open_requested = pyqtSignal(str)
+    remove_requested = pyqtSignal(str)
+
+    def __init__(self, item: ShortcutItem, theme: ThemeColors, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._item = item
+        self._icon = _base64_to_icon(item.icon_data)
+        self._theme = theme
+        self._hovered = False
+        self._tooltip_text = item.title.strip() or urlparse(item.url).netloc or item.url
+
+        self.setFixedSize(36, 36)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clicked.connect(lambda: self.open_requested.emit(self._item.url))
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def sizeHint(self) -> QSize:
+        return QSize(36, 36)
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        _show_pill_tooltip(self, self._tooltip_text, "right")
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        _hide_pill_tooltip(self)
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        _hide_pill_tooltip(self)
+        super().mousePressEvent(event)
+
+    def hideEvent(self, event) -> None:
+        _hide_pill_tooltip(self)
+        super().hideEvent(event)
+
+    def contextMenuEvent(self, event) -> None:
+        _hide_pill_tooltip(self)
+        menu = QMenu(self)
+        _style_context_menu(menu, self._theme)
+        remove_action = menu.addAction("Remove")
+        chosen = menu.exec(event.globalPos())
+        if chosen is remove_action:
+            self.remove_requested.emit(self._item.id)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self.isDown():
+            bg = self._theme.button_pressed
+        elif self._hovered:
+            bg = self._theme.button_hover
+        else:
+            bg = self._theme.background
+
+        circle = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(bg)
+        painter.drawEllipse(circle)
+
+        if self._icon is not None and not self._icon.isNull():
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            self._icon.paint(painter, QRect(8, 8, 20, 20), Qt.AlignmentFlag.AlignCenter)
+        else:
+            _draw_globe_icon(painter, QPointF(self.width() / 2.0, self.height() / 2.0), self._theme.muted_foreground, radius=7.5)
+
+
+class AddShortcutButton(QAbstractButton):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._hovered = False
+        self._tooltip_text = "Add current page to shortcuts"
+
+        self.setFixedSize(36, 36)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def sizeHint(self) -> QSize:
+        return QSize(36, 36)
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        _show_pill_tooltip(self, self._tooltip_text, "right")
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        _hide_pill_tooltip(self)
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        _hide_pill_tooltip(self)
+        super().mousePressEvent(event)
+
+    def hideEvent(self, event) -> None:
+        _hide_pill_tooltip(self)
+        super().hideEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        bg: QColor | None = None
+        if self.isDown():
+            bg = self._theme.button_pressed
+        elif self._hovered:
+            bg = self._theme.button_hover
+
+        circle = QRectF(1.5, 1.5, self.width() - 3.0, self.height() - 3.0)
+        border_color = self._theme.foreground if self._hovered else self._theme.muted_foreground
+        dash_pen = QPen(border_color, 1.4, Qt.PenStyle.CustomDashLine, Qt.PenCapStyle.RoundCap)
+        dash_pen.setDashPattern([3.2, 3.2])
+        painter.setPen(dash_pen)
+        painter.setBrush(bg if bg is not None else Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(circle)
+
+        plus_pen = QPen(border_color, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        painter.setPen(plus_pen)
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        painter.drawLine(QPointF(cx - 5.0, cy), QPointF(cx + 5.0, cy))
+        painter.drawLine(QPointF(cx, cy - 5.0), QPointF(cx, cy + 5.0))
+
+
+class ShortcutsSidebar(QWidget):
+    open_requested = pyqtSignal(str)
+    add_current_requested = pyqtSignal()
+
+    def __init__(self, store: ShortcutsStore, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._store = store
+        self._theme = LIGHT_THEME
+        self._buttons: list[ShortcutIconButton] = []
+        self._dirty = True
+
+        self.setFixedWidth(44)
+        self.setMouseTracking(True)
+        self.setStyleSheet("background: transparent; border: none;")
+
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+
+        self._scroll_area = QScrollArea(self)
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_area.setMouseTracking(True)
+        self._scroll_area.setStyleSheet("background: transparent; border: none;")
+        self._scroll_area.viewport().setStyleSheet("background: transparent;")
+
+        self._container = QWidget(self._scroll_area)
+        self._container.setMouseTracking(True)
+        self._container.setStyleSheet("background: transparent;")
+
+        self._layout = QVBoxLayout(self._container)
+        self._layout.setContentsMargins(0, 4, 0, 4)
+        self._layout.setSpacing(10)
+
+        self._add_button = AddShortcutButton(self._container)
+        self._add_button.clicked.connect(self.add_current_requested.emit)
+
+        self._scroll_area.setWidget(self._container)
+        self._scroll_area.verticalScrollBar().valueChanged.connect(
+            lambda _v: _hide_pill_tooltip(None, self)
+        )
+        outer_layout.addWidget(self._scroll_area)
+
+        self._store.changed.connect(self._mark_dirty_or_refresh)
+
+    def _mark_dirty_or_refresh(self) -> None:
+        if self.isVisible():
+            self._dirty = False
+            self.refresh()
+        else:
+            self._dirty = True
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._dirty:
+            self._dirty = False
+            self.refresh()
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self._add_button.set_theme(theme)
+        if self.isVisible():
+            for btn in self._buttons:
+                btn.set_theme(theme)
+            self.update()
+        else:
+            self._dirty = True
+
+    def refresh(self) -> None:
+        self._dirty = False
+        # Detach the persistent '+' button before clearing layout items
+        self._buttons.clear()
+        while self._layout.count():
+            item = self._layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None and widget is not self._add_button:
+                widget.deleteLater()
+
+        self._layout.addStretch(1)
+        for shortcut in self._store.items():
+            btn = ShortcutIconButton(shortcut, self._theme, self._container)
+            btn.open_requested.connect(self.open_requested.emit)
+            btn.remove_requested.connect(self._store.remove)
+            self._buttons.append(btn)
+            self._layout.addWidget(btn, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self._add_button.set_theme(self._theme)
+        self._layout.addWidget(self._add_button, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._layout.addStretch(1)
+
+
+class SearchEngineCard(QAbstractButton):
+    def __init__(self, engine: SearchEngine, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._engine = engine
+        self._icon: QIcon | None = None
+        self._theme = LIGHT_THEME
+        self._selected = False
+        self._hovered = False
+
+        self.setFixedHeight(52)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def engine_key(self) -> str:
+        return self._engine.key
+
+    def set_icon(self, icon: QIcon | None) -> None:
+        self._icon = icon
+        self.update()
+
+    def set_state(self, theme: ThemeColors, selected: bool) -> None:
+        self._theme = theme
+        self._selected = selected
+        self.update()
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self.isDown():
+            bg = self._theme.button_pressed
+        elif self._hovered:
+            bg = self._theme.search_hover_bg
+        else:
+            bg = self._theme.toolbar_bg
+
+        border_color = self._theme.accent if self._selected else self._theme.tab_divider
+        border_width = 1.6 if self._selected else 1.0
+        inset = border_width / 2.0
+        rect = QRectF(inset, inset, self.width() - border_width, self.height() - border_width)
+        painter.setPen(QPen(border_color, border_width))
+        painter.setBrush(bg)
+        painter.drawRoundedRect(rect, 10.0, 10.0)
+
+        # Site favicon inside a subtle circular container (fallback to globe while loading)
+        badge_rect = QRectF(12.0, (self.height() - 28.0) / 2.0, 28.0, 28.0)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.background)
+        painter.drawEllipse(badge_rect)
+
+        if self._icon is not None and not self._icon.isNull():
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            icon_rect = QRect(
+                int(round(badge_rect.center().x() - 9.0)),
+                int(round(badge_rect.center().y() - 9.0)),
+                18,
+                18,
+            )
+            self._icon.paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter)
+            painter.restore()
+        else:
+            _draw_globe_icon(painter, badge_rect.center(), self._theme.muted_foreground, radius=7.0)
+
+        text_left = 50.0
+        text_right = float(self.width()) - (34.0 if self._selected else 12.0)
+        text_width = max(0, int(text_right - text_left))
+        if text_width > 0:
+            name_font = QFont(self.font())
+            name_font.setPixelSize(13)
+            name_font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(name_font)
+            name_elided = QFontMetrics(name_font).elidedText(
+                self._engine.name, Qt.TextElideMode.ElideRight, text_width
+            )
+            painter.setPen(self._theme.foreground)
+            painter.drawText(
+                QRectF(text_left, 8.0, float(text_width), 18.0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                name_elided,
+            )
+
+            dom_font = QFont(self.font())
+            dom_font.setPixelSize(11)
+            painter.setFont(dom_font)
+            dom_elided = QFontMetrics(dom_font).elidedText(
+                self._engine.domain(), Qt.TextElideMode.ElideRight, text_width
+            )
+            painter.setPen(self._theme.muted_foreground)
+            painter.drawText(
+                QRectF(text_left, 26.0, float(text_width), 16.0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                dom_elided,
+            )
+
+        if self._selected:
+            cx = float(self.width()) - 20.0
+            cy = self.height() / 2.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.accent)
+            painter.drawEllipse(QPointF(cx, cy), 9.0, 9.0)
+
+            check_pen = QPen(QColor("#ffffff"), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(check_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            check = QPainterPath()
+            check.moveTo(cx - 3.6, cy + 0.2)
+            check.lineTo(cx - 1.0, cy + 2.8)
+            check.lineTo(cx + 3.8, cy - 2.6)
+            painter.drawPath(check)
+
+
+class SearchEngineSidebar(QWidget):
+    close_requested = pyqtSignal()
+
+    def __init__(self, store: SearchEngineStore, corner_radius: int = 10, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._store = store
+        self._corner_radius = corner_radius
+        self._theme = LIGHT_THEME
+        self._cards: list[SearchEngineCard] = []
+
+        self.setFixedWidth(280)
+        self.setMouseTracking(True)
+
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(1, 1, 1, 1)
+        root_layout.setSpacing(0)
+
+        header = QWidget(self)
+        header.setFixedHeight(44)
+        header.setMouseTracking(True)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(14, 0, 10, 0)
+        header_layout.setSpacing(8)
+
+        self._title_label = QLabel("Search Engine", header)
+        title_font = QFont(self._title_label.font())
+        title_font.setPixelSize(14)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        self._title_label.setFont(title_font)
+
+        self._close_button = SidebarCloseButton("Close search engine", header)
+        self._close_button.clicked.connect(self.close_requested.emit)
+
+        header_layout.addWidget(self._title_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        header_layout.addWidget(self._close_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._header_divider = QWidget(self)
+        self._header_divider.setFixedHeight(1)
+
+        self._scroll_area = QScrollArea(self)
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_area.setMouseTracking(True)
+
+        self._body = QWidget(self._scroll_area)
+        self._body.setMouseTracking(True)
+        body_layout = QVBoxLayout(self._body)
+        body_layout.setContentsMargins(10, 10, 10, 12)
+        body_layout.setSpacing(8)
+
+        self._hint_label = QLabel(
+            "Choose the default search engine used by the address bar, new tabs, and home button.",
+            self._body,
+        )
+        self._hint_label.setWordWrap(True)
+        hint_font = QFont(self._hint_label.font())
+        hint_font.setPixelSize(11)
+        self._hint_label.setFont(hint_font)
+        self._hint_label.setContentsMargins(2, 0, 2, 4)
+        body_layout.addWidget(self._hint_label)
+
+        for engine in SEARCH_ENGINES:
+            card = SearchEngineCard(engine, self._body)
+            card.clicked.connect(lambda _checked=False, k=engine.key: self._store.set_preset(k))
+            self._cards.append(card)
+            body_layout.addWidget(card)
+
+        # Custom search engine card
+        self._custom_heading = QLabel("Custom search engine", self._body)
+        ch_font = QFont(self._custom_heading.font())
+        ch_font.setPixelSize(12)
+        ch_font.setWeight(QFont.Weight.DemiBold)
+        self._custom_heading.setFont(ch_font)
+        self._custom_heading.setContentsMargins(4, 6, 0, 0)
+        body_layout.addWidget(self._custom_heading)
+
+        self._custom_card = MenuCard(self._body)
+        self._custom_card.card_layout.setContentsMargins(10, 10, 10, 10)
+        self._custom_card.card_layout.setSpacing(8)
+
+        custom_name, custom_template = self._store.custom_values()
+        self._custom_name_edit = QLineEdit(custom_name, self._custom_card)
+        self._custom_name_edit.setPlaceholderText("Engine name (e.g. SearXNG)")
+        self._custom_name_edit.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+
+        self._custom_url_edit = QLineEdit(custom_template, self._custom_card)
+        self._custom_url_edit.setPlaceholderText("https://example.com/search?q=%s")
+        self._custom_url_edit.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+
+        self._custom_status = QLabel("", self._custom_card)
+        self._custom_status.setWordWrap(True)
+        self._custom_status.setVisible(False)
+
+        self._apply_custom_btn = QPushButton("Use custom engine", self._custom_card)
+        self._apply_custom_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._apply_custom_btn.clicked.connect(self._on_apply_custom)
+
+        self._custom_card.card_layout.addWidget(self._custom_name_edit)
+        self._custom_card.card_layout.addWidget(self._custom_url_edit)
+        self._custom_card.card_layout.addWidget(self._custom_status)
+        self._custom_card.card_layout.addWidget(self._apply_custom_btn)
+
+        body_layout.addWidget(self._custom_card)
+        body_layout.addStretch(1)
+
+        self._scroll_area.setWidget(self._body)
+
+        root_layout.addWidget(header)
+        root_layout.addWidget(self._header_divider)
+        root_layout.addWidget(self._scroll_area, 1)
+
+        self._store.changed.connect(self._sync_selection)
+        self._store.icons_changed.connect(self._sync_icons)
+        self._sync_icons()
+
+    def _sync_icons(self) -> None:
+        for card in self._cards:
+            card.set_icon(self._store.icon_for(card.engine_key()))
+
+    def _on_apply_custom(self) -> None:
+        ok, err = self._store.set_custom(
+            self._custom_name_edit.text(),
+            self._custom_url_edit.text(),
+        )
+        if ok:
+            self._custom_status.setText(f"Active: {self._store.current_engine().name}")
+            self._custom_status.setStyleSheet(
+                f"color: {self._theme.accent.name()}; font-size: 11px; background: transparent;"
+            )
+            self._custom_status.setVisible(True)
+        else:
+            self._custom_status.setText(err)
+            self._custom_status.setStyleSheet(
+                f"color: {self._theme.close_hover.name()}; font-size: 11px; background: transparent;"
+            )
+            self._custom_status.setVisible(True)
+
+    def _sync_selection(self) -> None:
+        active_key = self._store.current_key()
+        for card in self._cards:
+            card.set_state(self._theme, card.engine_key() == active_key)
+        if active_key == "custom":
+            self._custom_status.setText(f"Active: {self._store.current_engine().name}")
+            self._custom_status.setStyleSheet(
+                f"color: {self._theme.accent.name()}; font-size: 11px; background: transparent;"
+            )
+            self._custom_status.setVisible(True)
+        else:
+            self._custom_status.setVisible(False)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self._title_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._hint_label.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
+        self._custom_heading.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._close_button.set_theme(theme)
+        self._header_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
+        self._custom_card.set_theme(theme)
+
+        field_style = (
+            f"QLineEdit {{"
+            f"  background-color: {theme.background.name()};"
+            f"  color: {theme.foreground.name()};"
+            f"  border: 1px solid {theme.tab_separator.name()};"
+            f"  border-radius: 7px;"
+            f"  padding: 6px 8px;"
+            f"  font-size: 12px;"
+            f"}}"
+            f"QLineEdit:focus {{"
+            f"  border: 1px solid {theme.accent.name()};"
+            f"}}"
+        )
+        self._custom_name_edit.setStyleSheet(field_style)
+        self._custom_url_edit.setStyleSheet(field_style)
+        self._apply_custom_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {theme.accent.name()};
+                color: #ffffff;
+                border: none;
+                border-radius: 7px;
+                padding: 7px 12px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background-color: {theme.accent.darker(110).name()};
+            }}
+            QPushButton:pressed {{
+                background-color: {theme.accent.darker(125).name()};
+            }}
+            """
+        )
+
+        self._scroll_area.viewport().setStyleSheet("background: transparent;")
+        self._body.setStyleSheet("background: transparent;")
+        handle_color = theme.tab_separator.name()
+        self._scroll_area.setStyleSheet(
+            f"""
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 8px;
+                margin: 4px 2px 4px 0px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {handle_color};
+                border-radius: 3px;
+                min-height: 24px;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
+            }}
+            """
+        )
+        self._sync_selection()
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        radius = float(self._corner_radius)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.background)
+        painter.drawRoundedRect(rect, radius, radius)
+
+
+class ClearBrowsingDataDialog(QDialog):
+    def __init__(self, theme: ThemeColors, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = theme
+
+        self.setModal(True)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedWidth(360)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 18)
+        layout.setSpacing(10)
+
+        title = QLabel("Delete browsing data?", self)
+        title_font = QFont(title.font())
+        title_font.setPixelSize(15)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        title.setFont(title_font)
+        title.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+
+        message = QLabel(
+            "This will permanently delete your browsing history, cached files, and cookies. "
+            "This action cannot be undone.",
+            self,
+        )
+        message.setWordWrap(True)
+        message_font = QFont(message.font())
+        message_font.setPixelSize(12)
+        message.setFont(message_font)
+        message.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
+
+        buttons_layout = QHBoxLayout()
+        buttons_layout.setContentsMargins(0, 8, 0, 0)
+        buttons_layout.setSpacing(8)
+        buttons_layout.addStretch(1)
+
+        cancel_btn = QPushButton("Cancel", self)
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setDefault(True)
+        cancel_btn.setAutoDefault(True)
+        cancel_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {theme.toolbar_bg.name()};
+                color: {theme.foreground.name()};
+                border: 1px solid {theme.tab_separator.name()};
+                border-radius: 8px;
+                padding: 7px 16px;
+                font-size: 12px;
+                font-weight: 500;
+            }}
+            QPushButton:hover {{
+                background-color: {theme.search_hover_bg.name()};
+            }}
+            QPushButton:pressed {{
+                background-color: {theme.tab_divider.name()};
+            }}
+            """
+        )
+        cancel_btn.clicked.connect(self.reject)
+
+        delete_btn = QPushButton("Delete", self)
+        delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        delete_btn.setAutoDefault(False)
+        delete_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {theme.close_hover.name()};
+                color: #ffffff;
+                border: none;
+                border-radius: 8px;
+                padding: 7px 16px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{
+                background-color: {theme.close_pressed.name()};
+            }}
+            QPushButton:pressed {{
+                background-color: #a51d2d;
+            }}
+            """
+        )
+        delete_btn.clicked.connect(self.accept)
+
+        buttons_layout.addWidget(cancel_btn)
+        buttons_layout.addWidget(delete_btn)
+
+        layout.addWidget(title)
+        layout.addWidget(message)
+        layout.addLayout(buttons_layout)
+
+        cancel_btn.setFocus()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        painter.setPen(QPen(self._theme.border, 1.0))
+        painter.setBrush(self._theme.background)
+        painter.drawRoundedRect(rect, 15.0, 15.0)
+
+
+_APP_ICON: QIcon | None = None
+
+
+def _get_app_icon() -> QIcon:
+    global _APP_ICON
+    if _APP_ICON is None:
+        icon = QIcon()
+        if APP_ICON_PATH.is_file():
+            reader = QImageReader(str(APP_ICON_PATH))
+            reader.setScaledSize(QSize(256, 256))
+            image = reader.read()
+            pixmap = QPixmap.fromImage(image) if not image.isNull() else QPixmap(str(APP_ICON_PATH))
+            if not pixmap.isNull():
+                for size in (32, 64, 128, 256):
+                    icon.addPixmap(
+                        pixmap.scaled(
+                            size,
+                            size,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                    )
+        _APP_ICON = icon
+    return _APP_ICON
+
+
+_OPEN_WINDOWS: list[EmberWindow] = []
+
+
+class EmberWindow(QMainWindow):
+    CORNER_RADIUS = 15
+    RESIZE_MARGIN = 7
+    TAB_FREEZE_AFTER_SECONDS = 180.0
+    TAB_DISCARD_AFTER_SECONDS = 900.0
+
+    def __init__(self, incognito: bool = False, initial_urls: list[str] | None = None) -> None:
+        super().__init__()
+        self._incognito = incognito
+        self._theme_store = _get_theme_store()
+        self._search_engine_store = _get_search_engine_store()
+        self._dark_mode = False
+        self._theme = LIGHT_THEME
+        self._applying_theme = False
+        self._last_menu_qss = ""
+        self._resize_cursor_active = False
+        self._tracker_blocker = _get_tracker_blocker()
+        if incognito:
+            self._profile = QWebEngineProfile(self)
+            self._profile.setUrlRequestInterceptor(self._tracker_blocker)
+            _configure_profile_settings(self._profile)
+        else:
+            self._profile = _get_shared_profile()
+        _install_auth_detector(self._profile)
+        self._skip_next_tab_home = False
+        self._password_prompt_open = False
+        self._last_prompt_sig = ("", "", "")
+        self._last_prompt_at = 0.0
+        self._auto_auth_attempts: dict[tuple[str, int, str], float] = {}
+        self._blocked_by_host: dict[str, dict[tuple[str, str], int]] = {}
+        self._tab_last_active: dict[QWebEngineView, float] = {}
+        self._lifecycle_timer = QTimer(self)
+        self._lifecycle_timer.setInterval(30_000)
+        self._lifecycle_timer.timeout.connect(self._manage_tab_lifecycles)
+        self._lifecycle_timer.start()
+        _OPEN_WINDOWS.append(self)
+
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setWindowTitle("Ember Browser")
+        app_icon = _get_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+        self.setMinimumSize(800, 700)
+        self.resize(960, 720)
+
+        self._root = WindowSurface(corner_radius=self.CORNER_RADIUS, parent=self)
+        self._root.setObjectName("windowRoot")
+
+        self._root_layout = QVBoxLayout(self._root)
+        self._root_layout.setContentsMargins(1, 1, 1, 1)
+        self._root_layout.setSpacing(0)
+
+        self.title_bar = TitleBar(self._root)
+        self.title_bar.setObjectName("titleBar")
+        self.main_area = QWidget(self._root)
+        self.main_area.setObjectName("mainArea")
+        self.main_area.setMouseTracking(True)
+
+        main_layout = QVBoxLayout(self.main_area)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        self.top_bar = TopBar(self.main_area)
+        self.top_bar.setObjectName("topBar")
+        self.content_area = RoundedContentArea(
+            corner_radius=self.CORNER_RADIUS - 1,
+            parent=self.main_area,
+        )
+        self.content_area.setObjectName("contentArea")
+
+        self.favourites_store = FavouritesStore(parent=self)
+        self.downloads_store = DownloadsStore(parent=self)
+        self.history_store = HistoryStore(parent=self)
+        self.passwords_store = PasswordsStore(parent=self)
+        self.shortcuts_store = ShortcutsStore(parent=self)
+
+        content_layout = QHBoxLayout(self.content_area)
+        content_layout.setContentsMargins(10, 10, 10, 10)
+        content_layout.setSpacing(10)
+
+        self.shortcuts_sidebar = ShortcutsSidebar(
+            self.shortcuts_store,
+            parent=self.content_area,
+        )
+        self.shortcuts_sidebar.setObjectName("shortcutsSidebar")
+        self.shortcuts_sidebar.setVisible(False)
+        self.shortcuts_sidebar.open_requested.connect(self._open_url_in_current_tab)
+        self.shortcuts_sidebar.add_current_requested.connect(self._add_current_page_to_shortcuts)
+
+        self.web_container = WebViewContainer(corner_radius=10, parent=self.content_area)
+        self.web_container.setObjectName("webContainer")
+        self.web_stack = self.web_container.web_stack
+
+        self.favourites_sidebar = FavouritesSidebar(
+            self.favourites_store,
+            corner_radius=10,
+            parent=self.content_area,
+        )
+        self.favourites_sidebar.setObjectName("favouritesSidebar")
+        self.favourites_sidebar.setVisible(False)
+        self.favourites_sidebar.open_requested.connect(self._open_url_in_current_tab)
+        self.favourites_sidebar.close_requested.connect(lambda: self._set_active_sidebar(None))
+
+        self.downloads_sidebar = DownloadsSidebar(
+            self.downloads_store,
+            corner_radius=10,
+            parent=self.content_area,
+        )
+        self.downloads_sidebar.setObjectName("downloadsSidebar")
+        self.downloads_sidebar.setVisible(False)
+        self.downloads_sidebar.open_requested.connect(self._open_downloaded_file)
+        self.downloads_sidebar.close_requested.connect(lambda: self._set_active_sidebar(None))
+
+        self.history_sidebar = HistorySidebar(
+            self.history_store,
+            corner_radius=10,
+            parent=self.content_area,
+        )
+        self.history_sidebar.setObjectName("historySidebar")
+        self.history_sidebar.setVisible(False)
+        self.history_sidebar.open_requested.connect(self._open_url_in_current_tab)
+        self.history_sidebar.close_requested.connect(lambda: self._set_active_sidebar(None))
+
+        self.passwords_sidebar = PasswordsSidebar(
+            self.passwords_store,
+            corner_radius=10,
+            parent=self.content_area,
+        )
+        self.passwords_sidebar.setObjectName("passwordsSidebar")
+        self.passwords_sidebar.setVisible(False)
+        self.passwords_sidebar.open_requested.connect(self._open_url_in_current_tab)
+        self.passwords_sidebar.close_requested.connect(lambda: self._set_active_sidebar(None))
+
+        self.privacy_sidebar = PrivacySidebar(
+            self._tracker_blocker,
+            corner_radius=10,
+            parent=self.content_area,
+        )
+        self.privacy_sidebar.setObjectName("privacySidebar")
+        self.privacy_sidebar.setVisible(False)
+        self.privacy_sidebar.global_toggled.connect(self._on_tracker_blocking_toggled)
+        self.privacy_sidebar.site_toggled.connect(self._on_site_tracker_toggled)
+        self.privacy_sidebar.close_requested.connect(lambda: self._set_active_sidebar(None))
+
+        self.themes_sidebar = ThemesSidebar(
+            self._theme_store,
+            corner_radius=10,
+            parent=self.content_area,
+        )
+        self.themes_sidebar.setObjectName("themesSidebar")
+        self.themes_sidebar.setVisible(False)
+        self.themes_sidebar.theme_selected.connect(self._on_theme_selected)
+        self.themes_sidebar.close_requested.connect(lambda: self._set_active_sidebar(None))
+
+        self.search_engine_sidebar = SearchEngineSidebar(
+            self._search_engine_store,
+            corner_radius=10,
+            parent=self.content_area,
+        )
+        self.search_engine_sidebar.setObjectName("searchEngineSidebar")
+        self.search_engine_sidebar.setVisible(False)
+        self.search_engine_sidebar.close_requested.connect(lambda: self._set_active_sidebar(None))
+
+        self.menu_sidebar = MenuSidebar(
+            corner_radius=10,
+            parent=self.content_area,
+        )
+        self.menu_sidebar.setObjectName("menuSidebar")
+        self.menu_sidebar.setVisible(False)
+        self.menu_sidebar.close_requested.connect(lambda: self._set_active_sidebar(None))
+        self.menu_sidebar.set_default_browser_requested.connect(self._set_as_default_browser)
+        self.menu_sidebar.new_tab_requested.connect(self._menu_new_tab)
+        self.menu_sidebar.new_window_requested.connect(self._open_new_window)
+        self.menu_sidebar.incognito_requested.connect(self._open_incognito_window)
+        self.menu_sidebar.history_requested.connect(self._open_history_sidebar)
+        self.menu_sidebar.downloads_requested.connect(lambda: self._set_active_sidebar("downloads"))
+        self.menu_sidebar.favourites_requested.connect(lambda: self._set_active_sidebar("favourites"))
+        self.menu_sidebar.passwords_requested.connect(lambda: self._set_active_sidebar("passwords"))
+        self.menu_sidebar.privacy_requested.connect(self._open_privacy_sidebar)
+        self.menu_sidebar.themes_requested.connect(lambda: self._set_active_sidebar("themes"))
+        self.menu_sidebar.search_engine_requested.connect(lambda: self._set_active_sidebar("search_engine"))
+        self.menu_sidebar.clear_data_requested.connect(self._clear_browsing_data)
+        self.menu_sidebar.zoom_out_requested.connect(self._zoom_out)
+        self.menu_sidebar.zoom_in_requested.connect(self._zoom_in)
+        self.menu_sidebar.zoom_reset_requested.connect(self._zoom_reset)
+        self.menu_sidebar.fullscreen_requested.connect(self._toggle_fullscreen)
+        self.menu_sidebar.print_requested.connect(self._print_current_page)
+        self.menu_sidebar.save_page_requested.connect(self._save_current_page)
+        self.menu_sidebar.view_source_requested.connect(self._view_page_source)
+        self.menu_sidebar.reload_requested.connect(self._reload_page)
+        self.menu_sidebar.quit_requested.connect(self.close)
+
+        content_layout.addWidget(self.shortcuts_sidebar, 0)
+        content_layout.addWidget(self.web_container, 1)
+        content_layout.addWidget(self.favourites_sidebar, 0)
+        content_layout.addWidget(self.downloads_sidebar, 0)
+        content_layout.addWidget(self.history_sidebar, 0)
+        content_layout.addWidget(self.passwords_sidebar, 0)
+        content_layout.addWidget(self.privacy_sidebar, 0)
+        content_layout.addWidget(self.themes_sidebar, 0)
+        content_layout.addWidget(self.search_engine_sidebar, 0)
+        content_layout.addWidget(self.menu_sidebar, 0)
+
+        main_layout.addWidget(self.top_bar)
+        main_layout.addWidget(self.content_area, 1)
+
+        self._root_layout.addWidget(self.title_bar)
+        self._root_layout.addWidget(self.main_area, 1)
+
+        self.setCentralWidget(self._root)
+        self._pill_tooltip = PillTooltip(self)
+
+        self.title_bar.minimize_button.clicked.connect(self.showMinimized)
+        self.title_bar.maximize_button.clicked.connect(self._toggle_maximize)
+        self.title_bar.close_button.clicked.connect(self.close)
+        self.title_bar.tab_added.connect(self._on_tab_added)
+        self.title_bar.tab_closed.connect(self._on_tab_closed)
+        self.title_bar.active_tab_changed.connect(self._on_active_tab_changed)
+        self.title_bar.last_tab_closed.connect(self.close)
+
+        self.top_bar.sidebar_button.clicked.connect(self._toggle_shortcuts_sidebar)
+        self.top_bar.back_button.clicked.connect(self._navigate_back)
+        self.top_bar.forward_button.clicked.connect(self._navigate_forward)
+        self.top_bar.refresh_button.clicked.connect(self._reload_page)
+        self.top_bar.home_button.clicked.connect(self._navigate_home)
+        self.top_bar.favourites_button.clicked.connect(self._toggle_favourites_sidebar)
+        self.top_bar.downloads_button.clicked.connect(self._toggle_downloads_sidebar)
+        self.top_bar.history_button.clicked.connect(self._toggle_history_sidebar)
+        self.top_bar.menu_button.clicked.connect(self._toggle_menu_sidebar)
+        self.top_bar.search_bar.line_edit.returnPressed.connect(self._navigate_from_search)
+        self.top_bar.search_bar.favourite_toggled.connect(self._toggle_current_favourite)
+        self.favourites_store.changed.connect(self._sync_favourite_star)
+        self._tracker_blocker.tracker_blocked.connect(self._on_tracker_blocked)
+        self._tracker_blocker.settings_changed.connect(self._sync_privacy_ui)
+        self._theme_store.changed.connect(self._on_theme_store_changed)
+        self._search_engine_store.changed.connect(self._sync_search_engine_ui)
+        self.menu_sidebar.set_tracker_blocking_status(self._tracker_blocker.is_enabled())
+        self._sync_search_engine_ui()
+
+        if self._profile is not None:
+            self._profile.downloadRequested.connect(self._on_download_requested)
+
+        self._setup_shortcuts()
+
+        app = QGuiApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+            app.styleHints().colorSchemeChanged.connect(self._on_color_scheme_changed)
+
+        self.apply_system_theme()
+        if initial_urls:
+            for url_arg in initial_urls:
+                self._skip_next_tab_home = True
+                try:
+                    self.title_bar.add_tab("Incognito" if self._incognito else "New tab")
+                finally:
+                    self._skip_next_tab_home = False
+                view = self.current_webview()
+                if view is not None:
+                    view.setUrl(resolve_url(url_arg, self._search_engine_store.current_engine()))
+        else:
+            self.title_bar.add_tab("Incognito" if self._incognito else "New tab")
+        self.setFocus()
+
+    def _setup_shortcuts(self) -> None:
+        bindings = [
+            ("Ctrl+T", lambda: self.title_bar.add_tab("Incognito" if self._incognito else "New tab")),
+            ("Ctrl+N", self._open_new_window),
+            ("Ctrl+Shift+N", self._open_incognito_window),
+            ("Ctrl+H", self._toggle_history_sidebar),
+            ("Ctrl+J", self._toggle_downloads_sidebar),
+            ("Ctrl+Shift+Del", self._clear_browsing_data),
+            ("Ctrl++", self._zoom_in),
+            ("Ctrl+=", self._zoom_in),
+            ("Ctrl+-", self._zoom_out),
+            ("Ctrl+0", self._zoom_reset),
+            ("F11", self._toggle_fullscreen),
+            ("Ctrl+P", self._print_current_page),
+            ("Ctrl+S", self._save_current_page),
+            ("Ctrl+U", self._view_page_source),
+            ("Ctrl+R", self._reload_page),
+            ("Ctrl+Q", self.close),
+        ]
+        self._shortcuts: list[QShortcut] = []
+        for seq, handler in bindings:
+            shortcut = QShortcut(QKeySequence(seq), self)
+            shortcut.activated.connect(handler)
+            self._shortcuts.append(shortcut)
+
+    def current_webview(self) -> QWebEngineView | None:
+        widget = self.web_stack.currentWidget()
+        return widget if isinstance(widget, QWebEngineView) else None
+
+    def _on_tab_added(self, _index: int) -> None:
+        view = EmberWebEngineView(self.web_stack)
+        view.set_theme(self._theme)
+        page = EmberWebEnginePage(self._profile, view) if self._profile is not None else EmberWebEnginePage(view)
+        page.auth_submitted.connect(
+            lambda site, origin, user, pw, v=view: self._on_auth_submitted(v, site, origin, user, pw)
+        )
+        page.auto_auth_triggered.connect(
+            lambda step, origin, v=view: self._on_auto_auth_triggered(v, step, origin)
+        )
+        page.newWindowRequested.connect(self._on_new_window_requested)
+        page.windowCloseRequested.connect(lambda v=view: self._on_page_close_requested(v))
+        view.setPage(page)
+        view.page().setBackgroundColor(self._theme.background)
+        view.urlChanged.connect(lambda url, v=view: self._on_view_url_changed(v, url))
+        view.titleChanged.connect(lambda title, v=view: self._on_view_title_changed(v, title))
+        view.iconChanged.connect(lambda icon, v=view: self._on_view_icon_changed(v, icon))
+        view.loadFinished.connect(lambda ok, v=view: self._on_view_load_finished(v, ok))
+        self._tab_last_active[view] = time.monotonic()
+        self.web_stack.addWidget(view)
+        if not self._skip_next_tab_home:
+            view.setUrl(QUrl(self._search_engine_store.current_engine().home_url))
+
+    def _on_new_window_requested(self, request: QWebEngineNewWindowRequest) -> None:
+        dest = request.destination()
+        activate = dest != QWebEngineNewWindowRequest.DestinationType.InNewBackgroundTab
+        self._skip_next_tab_home = True
+        try:
+            idx = self.title_bar.add_tab("New tab", activate=activate)
+        finally:
+            self._skip_next_tab_home = False
+
+        widget = self.web_stack.widget(idx)
+        if isinstance(widget, QWebEngineView):
+            page = widget.page()
+            if page is not None:
+                request.openIn(page)
+
+    def _on_page_close_requested(self, view: QWebEngineView) -> None:
+        try:
+            idx = self.web_stack.indexOf(view)
+        except RuntimeError:
+            return
+        if idx >= 0 and self.web_stack.count() > 1:
+            self.title_bar.close_tab(idx)
+
+    def _on_auto_auth_triggered(self, view: QWebEngineView, step: str, origin: str) -> None:
+        now = time.time()
+        view_id = id(view)
+        if step == "full":
+            self._auto_auth_attempts[("user", view_id, origin)] = now
+            self._auto_auth_attempts[("pw", view_id, origin)] = now
+        else:
+            self._auto_auth_attempts[(step, view_id, origin)] = now
+
+    def _try_auto_authenticate(self, view: QWebEngineView, url: QUrl) -> None:
+        if self._incognito:
+            return
+        try:
+            if self.web_stack.indexOf(view) < 0:
+                return
+        except RuntimeError:
+            return
+        url_str = url.toString().strip()
+        if not url_str:
+            return
+        entry = self.passwords_store.find_for_url(url_str)
+        if entry is None or not entry.password:
+            return
+
+        parsed = urlparse(url_str)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        now = time.time()
+        cooldown = 45.0
+        view_id = id(view)
+
+        allow_user = (now - self._auto_auth_attempts.get(("user", view_id, origin), 0.0)) >= cooldown
+        allow_pw = (now - self._auto_auth_attempts.get(("pw", view_id, origin), 0.0)) >= cooldown
+        if not allow_user and not allow_pw:
+            return
+
+        js = _build_auto_auth_js(entry.username, entry.password, allow_user, allow_pw)
+        view.page().runJavaScript(js)
+
+    def _on_auth_submitted(
+        self,
+        view: QWebEngineView,
+        site: str,
+        origin: str,
+        username: str,
+        password: str,
+    ) -> None:
+        if self._incognito or not site or not password:
+            return
+        if self.passwords_store.has_exact(site, username, password):
+            return
+        now = time.time()
+        sig = (site.lower(), username, password)
+        if sig == self._last_prompt_sig and (now - self._last_prompt_at) < 3.0:
+            return
+        self._last_prompt_sig = sig
+        self._last_prompt_at = now
+        QTimer.singleShot(
+            250,
+            lambda v=view, s=site, o=origin, u=username, p=password: self._prompt_save_password(
+                v, s, o, u, p
+            ),
+        )
+
+    def _prompt_save_password(
+        self,
+        view: QWebEngineView,
+        site: str,
+        origin: str,
+        username: str,
+        password: str,
+    ) -> None:
+        if self._password_prompt_open or not self.isVisible():
+            return
+        if self.passwords_store.has_exact(site, username, password):
+            return
+        self._password_prompt_open = True
+        try:
+            is_update = self.passwords_store.has_account(site, username)
+            dialog = SavePasswordDialog(site, username, password, is_update, self._theme, parent=self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                final_user, final_pw = dialog.credentials()
+                if final_pw:
+                    icon = None
+                    try:
+                        if self.web_stack.indexOf(view) >= 0:
+                            icon = view.icon()
+                    except RuntimeError:
+                        pass
+                    self.passwords_store.save_entry(site, origin, final_user, final_pw, icon)
+        finally:
+            self._password_prompt_open = False
+
+    def _on_tab_closed(self, index: int) -> None:
+        widget = self.web_stack.widget(index)
+        if widget is not None:
+            if isinstance(widget, QWebEngineView):
+                self._tab_last_active.pop(widget, None)
+            widget_id = id(widget)
+            stale_keys = [k for k in self._auto_auth_attempts if k[1] == widget_id]
+            for k in stale_keys:
+                self._auto_auth_attempts.pop(k, None)
+            self.web_stack.removeWidget(widget)
+            widget.deleteLater()
+
+    def _on_active_tab_changed(self, index: int) -> None:
+        now = time.monotonic()
+        prev = self.current_webview()
+        if prev is not None:
+            self._tab_last_active[prev] = now
+        if 0 <= index < self.web_stack.count():
+            self.web_stack.setCurrentIndex(index)
+        current = self.current_webview()
+        if current is not None:
+            self._tab_last_active[current] = now
+            page = current.page()
+            if page is not None and page.lifecycleState() != QWebEnginePage.LifecycleState.Active:
+                page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
+        self._sync_toolbar_for_active_view()
+
+    def _manage_tab_lifecycles(self) -> None:
+        now = time.monotonic()
+        current = self.current_webview()
+        for i in range(self.web_stack.count()):
+            view = self.web_stack.widget(i)
+            if not isinstance(view, QWebEngineView):
+                continue
+            if view is current:
+                self._tab_last_active[view] = now
+                continue
+            page = view.page()
+            if page is None:
+                continue
+            if page.recentlyAudible():
+                self._tab_last_active[view] = now
+                continue
+            idle = now - self._tab_last_active.get(view, now)
+            state = page.lifecycleState()
+            if idle >= self.TAB_DISCARD_AFTER_SECONDS:
+                if state == QWebEnginePage.LifecycleState.Active:
+                    page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
+                elif state == QWebEnginePage.LifecycleState.Frozen:
+                    page.setLifecycleState(QWebEnginePage.LifecycleState.Discarded)
+            elif idle >= self.TAB_FREEZE_AFTER_SECONDS:
+                if state == QWebEnginePage.LifecycleState.Active:
+                    page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
+
+    def _on_view_url_changed(self, view: QWebEngineView, url: QUrl) -> None:
+        url_str = url.toString().strip()
+        host = url.host().lower()
+        if host:
+            self._blocked_by_host[host] = {}
+        if url_str and not self._incognito:
+            self.history_store.record(url_str, view.title(), view.icon())
+            QTimer.singleShot(
+                400,
+                lambda v=view, u=QUrl(url): self._try_auto_authenticate(v, u),
+            )
+        if view is self.current_webview():
+            line_edit = self.top_bar.search_bar.line_edit
+            if not line_edit.hasFocus():
+                line_edit.setText(url_str)
+            self._sync_nav_buttons(view)
+            self._sync_favourite_star()
+            if self.privacy_sidebar.isVisible():
+                self._sync_privacy_ui()
+
+    def _on_view_title_changed(self, view: QWebEngineView, title: str) -> None:
+        index = self.web_stack.indexOf(view)
+        if index >= 0:
+            self.title_bar.set_tab_title(index, title)
+        url_str = view.url().toString().strip()
+        if url_str and not self._incognito:
+            self.history_store.update_title(url_str, title)
+
+    def _on_view_icon_changed(self, view: QWebEngineView, icon: QIcon) -> None:
+        index = self.web_stack.indexOf(view)
+        if index >= 0:
+            self.title_bar.set_tab_icon(index, icon)
+        url = view.url().toString().strip()
+        if url:
+            if not self._incognito:
+                self.history_store.update_icon(url, icon)
+            self.passwords_store.update_icon(url, icon)
+            self.shortcuts_store.update_icon(url, icon)
+            if self.favourites_store.is_favourite(url):
+                self.favourites_store.update_icon(url, icon)
+
+    def _on_view_load_finished(self, view: QWebEngineView, ok: bool) -> None:
+        if view is self.current_webview():
+            self._sync_nav_buttons(view)
+        if ok:
+            self._try_auto_authenticate(view, view.url())
+
+    def _sync_toolbar_for_active_view(self) -> None:
+        view = self.current_webview()
+        line_edit = self.top_bar.search_bar.line_edit
+        if view is None:
+            line_edit.clear()
+            self.top_bar.back_button.setEnabled(False)
+            self.top_bar.forward_button.setEnabled(False)
+            self.top_bar.search_bar.set_favourited(False)
+            return
+
+        if not line_edit.hasFocus():
+            line_edit.setText(view.url().toString())
+        self._sync_nav_buttons(view)
+        self._sync_favourite_star()
+        self.menu_sidebar.set_zoom_percent(round(view.zoomFactor() * 100))
+        if self.privacy_sidebar.isVisible():
+            self._sync_privacy_ui()
+
+    def _sync_favourite_star(self) -> None:
+        view = self.current_webview()
+        url = view.url().toString() if view is not None else ""
+        self.top_bar.search_bar.set_favourited(self.favourites_store.is_favourite(url))
+
+    def _toggle_current_favourite(self) -> None:
+        view = self.current_webview()
+        if view is None:
+            return
+        url = view.url().toString().strip()
+        if not url:
+            return
+        title = view.title().strip() or url
+        self.favourites_store.toggle(title, url, view.icon())
+
+    def _toggle_shortcuts_sidebar(self) -> None:
+        visible = not self.shortcuts_sidebar.isVisible()
+        self.shortcuts_sidebar.setVisible(visible)
+        self.top_bar.sidebar_button.set_active(visible)
+
+    def _add_current_page_to_shortcuts(self) -> None:
+        view = self.current_webview()
+        if view is None:
+            return
+        url = view.url().toString().strip()
+        if not url:
+            return
+        title = view.title().strip() or url
+        self.shortcuts_store.add(title, url, view.icon())
+
+    def _set_active_sidebar(self, name: str | None) -> None:
+        show_fav = name == "favourites"
+        show_dl = name == "downloads"
+        show_hist = name == "history"
+        show_pw = name == "passwords"
+        show_priv = name == "privacy"
+        show_themes = name == "themes"
+        show_engine = name == "search_engine"
+        show_menu = name == "menu"
+        self.favourites_sidebar.setVisible(show_fav)
+        self.downloads_sidebar.setVisible(show_dl)
+        self.history_sidebar.setVisible(show_hist)
+        self.passwords_sidebar.setVisible(show_pw)
+        self.privacy_sidebar.setVisible(show_priv)
+        self.themes_sidebar.setVisible(show_themes)
+        self.search_engine_sidebar.setVisible(show_engine)
+        self.menu_sidebar.setVisible(show_menu)
+        self.top_bar.favourites_button.set_active(show_fav)
+        self.top_bar.downloads_button.set_active(show_dl)
+        self.top_bar.history_button.set_active(show_hist)
+        self.top_bar.menu_button.set_active(
+            show_menu or show_pw or show_priv or show_themes or show_engine
+        )
+
+    def _sync_search_engine_ui(self) -> None:
+        engine = self._search_engine_store.current_engine()
+        self.menu_sidebar.set_search_engine_name(engine.name)
+        self.top_bar.search_bar.set_engine_name(engine.name)
+
+    def _on_theme_selected(self, key: str) -> None:
+        self._theme_store.set_preset(key)
+
+    def _on_theme_store_changed(self, _key: str) -> None:
+        self.apply_system_theme()
+
+    def _open_privacy_sidebar(self) -> None:
+        self._sync_privacy_ui()
+        self._set_active_sidebar("privacy")
+
+    def _on_tracker_blocked(self, first_party_host: str, blocked_host: str, category: str) -> None:
+        fp = first_party_host.lower()
+        bucket = self._blocked_by_host.setdefault(fp, {})
+        key = (blocked_host, category)
+        bucket[key] = bucket.get(key, 0) + 1
+        if self.privacy_sidebar.isVisible():
+            view = self.current_webview()
+            current_host = view.url().host().lower() if view is not None else ""
+            if current_host == fp or not current_host:
+                self._sync_privacy_ui()
+
+    def _on_tracker_blocking_toggled(self, enabled: bool) -> None:
+        self._tracker_blocker.set_enabled(enabled)
+        self._reload_page()
+
+    def _on_site_tracker_toggled(self, host: str, protect_site: bool) -> None:
+        self._tracker_blocker.set_site_allowed(host, not protect_site)
+        self._reload_page()
+
+    def _sync_privacy_ui(self) -> None:
+        self.menu_sidebar.set_tracker_blocking_status(self._tracker_blocker.is_enabled())
+        view = self.current_webview()
+        host = view.url().host().lower() if view is not None else ""
+        blocked = self._blocked_by_host.get(host, {}) if host else {}
+        self.privacy_sidebar.refresh_state(host, blocked)
+
+    def _toggle_favourites_sidebar(self) -> None:
+        self._set_active_sidebar(None if self.favourites_sidebar.isVisible() else "favourites")
+
+    def _toggle_downloads_sidebar(self) -> None:
+        self._set_active_sidebar(None if self.downloads_sidebar.isVisible() else "downloads")
+
+    def _open_history_sidebar(self) -> None:
+        self.history_sidebar.reset_to_first_page()
+        self._set_active_sidebar("history")
+
+    def _toggle_history_sidebar(self) -> None:
+        if self.history_sidebar.isVisible():
+            self._set_active_sidebar(None)
+        else:
+            self._open_history_sidebar()
+
+    def _toggle_menu_sidebar(self) -> None:
+        if self.menu_sidebar.isVisible():
+            self._set_active_sidebar(None)
+        else:
+            self._refresh_default_browser_status()
+            view = self.current_webview()
+            if view is not None:
+                self.menu_sidebar.set_zoom_percent(round(view.zoomFactor() * 100))
+            self._set_active_sidebar("menu")
+
+    def _refresh_default_browser_status(self) -> None:
+        self.menu_sidebar.set_is_default_browser(is_default_browser())
+
+    def _set_as_default_browser(self) -> None:
+        is_default = set_as_default_browser()
+        for win in _OPEN_WINDOWS:
+            win.menu_sidebar.set_is_default_browser(is_default)
+
+    def _menu_new_tab(self) -> None:
+        self.title_bar.add_tab("Incognito" if self._incognito else "New tab")
+        self._set_active_sidebar(None)
+
+    def _open_new_window(self) -> None:
+        win = EmberWindow(incognito=False)
+        win.show()
+        self._set_active_sidebar(None)
+
+    def _open_incognito_window(self) -> None:
+        win = EmberWindow(incognito=True)
+        win.show()
+        self._set_active_sidebar(None)
+
+    def _clear_browsing_data(self) -> None:
+        dialog = ClearBrowsingDataDialog(self._theme, parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.history_store.clear()
+        if self._profile is not None:
+            self._profile.clearHttpCache()
+            cookie_store = self._profile.cookieStore()
+            if cookie_store is not None:
+                cookie_store.deleteAllCookies()
+
+    def _set_zoom(self, factor: float) -> None:
+        view = self.current_webview()
+        if view is None:
+            return
+        clamped = max(0.25, min(3.0, round(factor, 2)))
+        view.setZoomFactor(clamped)
+        self.menu_sidebar.set_zoom_percent(round(clamped * 100))
+
+    def _zoom_in(self) -> None:
+        view = self.current_webview()
+        if view is not None:
+            self._set_zoom(view.zoomFactor() + 0.1)
+
+    def _zoom_out(self) -> None:
+        view = self.current_webview()
+        if view is not None:
+            self._set_zoom(view.zoomFactor() - 0.1)
+
+    def _zoom_reset(self) -> None:
+        self._set_zoom(1.0)
+
+    def _toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def _print_current_page(self) -> None:
+        view = self.current_webview()
+        if view is None:
+            return
+        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        safe_title = "".join(c if c.isalnum() or c in (" ", "-", "_") else "_" for c in (view.title() or "page")).strip() or "page"
+        out_path = DOWNLOADS_DIR / f"{safe_title}.pdf"
+        counter = 1
+        while out_path.exists():
+            out_path = DOWNLOADS_DIR / f"{safe_title} ({counter}).pdf"
+            counter += 1
+        view.page().printToPdf(str(out_path))
+        self._set_active_sidebar(None)
+
+    def _save_current_page(self) -> None:
+        view = self.current_webview()
+        if view is None:
+            return
+        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        safe_title = "".join(c if c.isalnum() or c in (" ", "-", "_") else "_" for c in (view.title() or "page")).strip() or "page"
+        out_path = DOWNLOADS_DIR / f"{safe_title}.html"
+        counter = 1
+        while out_path.exists():
+            out_path = DOWNLOADS_DIR / f"{safe_title} ({counter}).html"
+            counter += 1
+        view.page().save(str(out_path))
+        self._set_active_sidebar(None)
+
+    def _view_page_source(self) -> None:
+        view = self.current_webview()
+        if view is None:
+            return
+        url = view.url().toString().strip()
+        if not url or url.startswith("view-source:"):
+            return
+        self._skip_next_tab_home = True
+        try:
+            self.title_bar.add_tab("Source")
+        finally:
+            self._skip_next_tab_home = False
+        new_view = self.current_webview()
+        if new_view is not None:
+            new_view.setUrl(QUrl(f"view-source:{url}"))
+        self._set_active_sidebar(None)
+
+    def _on_download_requested(self, download: QWebEngineDownloadRequest) -> None:
+        page = download.page()
+        if page is not None:
+            owns_page = any(
+                isinstance(self.web_stack.widget(i), QWebEngineView)
+                and self.web_stack.widget(i).page() is page
+                for i in range(self.web_stack.count())
+            )
+            if not owns_page:
+                return
+        self.downloads_store.add_download(download)
+        self._set_active_sidebar("downloads")
+
+    def _open_downloaded_file(self, file_path: str) -> None:
+        if file_path and Path(file_path).exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(file_path))
+
+    def _open_url_in_current_tab(self, url: str) -> None:
+        view = self.current_webview()
+        if view is not None:
+            view.setUrl(QUrl(url))
+            view.setFocus()
+
+    def _sync_nav_buttons(self, view: QWebEngineView) -> None:
+        history = view.history()
+        self.top_bar.back_button.setEnabled(history.canGoBack())
+        self.top_bar.forward_button.setEnabled(history.canGoForward())
+
+    def _navigate_back(self) -> None:
+        view = self.current_webview()
+        if view is not None:
+            view.back()
+
+    def _navigate_forward(self) -> None:
+        view = self.current_webview()
+        if view is not None:
+            view.forward()
+
+    def _reload_page(self) -> None:
+        view = self.current_webview()
+        if view is not None:
+            view.reload()
+
+    def _navigate_home(self) -> None:
+        view = self.current_webview()
+        if view is not None:
+            view.setUrl(QUrl(self._search_engine_store.current_engine().home_url))
+
+    def _navigate_from_search(self) -> None:
+        view = self.current_webview()
+        if view is None:
+            return
+        line_edit = self.top_bar.search_bar.line_edit
+        url = resolve_url(line_edit.text(), self._search_engine_store.current_engine())
+        line_edit.clearFocus()
+        view.setUrl(url)
+        view.setFocus()
+
+    def _toggle_maximize(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def _on_color_scheme_changed(self, _scheme: Qt.ColorScheme) -> None:
+        self.apply_system_theme()
+
+    def apply_system_theme(self) -> None:
+        if self._applying_theme:
+            return
+        self._applying_theme = True
+        try:
+            app = QGuiApplication.instance()
+            self._dark_mode = is_system_dark_mode(app) if app is not None else False
+            self._theme = self._theme_store.colors_for(self._dark_mode)
+            self._update_appearance()
+        finally:
+            self._applying_theme = False
+
+    def _update_appearance(self) -> None:
+        maximized_or_full = self.isMaximized() or self.isFullScreen()
+        margin = 0 if maximized_or_full else 1
+        self._root_layout.setContentsMargins(margin, margin, margin, margin)
+        self._root.set_appearance(self._theme, maximized_or_full)
+        self.content_area.set_appearance(self._theme, not maximized_or_full)
+        self.web_container.set_theme(self._theme)
+        self.shortcuts_sidebar.set_theme(self._theme)
+        self.favourites_sidebar.set_theme(self._theme)
+        self.downloads_sidebar.set_theme(self._theme)
+        self.history_sidebar.set_theme(self._theme)
+        self.passwords_sidebar.set_theme(self._theme)
+        self.privacy_sidebar.set_theme(self._theme)
+        self.themes_sidebar.set_theme(self._theme, self._dark_mode)
+        self.search_engine_sidebar.set_theme(self._theme)
+        self.menu_sidebar.set_theme(self._theme)
+        self.menu_sidebar.set_theme_name(self._theme_store.current_preset().name)
+        self.title_bar.set_theme(self._theme)
+        self.top_bar.set_theme(self._theme)
+        self._pill_tooltip.set_theme(self._theme)
+        menu_qss = _menu_stylesheet(self._theme)
+        if menu_qss != self._last_menu_qss:
+            self._last_menu_qss = menu_qss
+            self.setStyleSheet(menu_qss)
+        for i in range(self.web_stack.count()):
+            widget = self.web_stack.widget(i)
+            if isinstance(widget, EmberWebEngineView):
+                widget.set_theme(self._theme)
+            if isinstance(widget, QWebEngineView):
+                widget.page().setBackgroundColor(self._theme.background)
+
+    def _resize_edges_at(self, pos: QPoint) -> Qt.Edge | None:
+        m = self.RESIZE_MARGIN
+        w = self.width()
+        h = self.height()
+
+        edges: Qt.Edge | None = None
+        if pos.x() <= m:
+            edges = Qt.Edge.LeftEdge
+        elif pos.x() >= w - m:
+            edges = Qt.Edge.RightEdge
+
+        if pos.y() <= m:
+            edges = Qt.Edge.TopEdge if edges is None else edges | Qt.Edge.TopEdge
+        elif pos.y() >= h - m:
+            edges = Qt.Edge.BottomEdge if edges is None else edges | Qt.Edge.BottomEdge
+
+        return edges
+
+    @staticmethod
+    def _cursor_for_edges(edges: Qt.Edge) -> Qt.CursorShape:
+        left = bool(edges & Qt.Edge.LeftEdge)
+        right = bool(edges & Qt.Edge.RightEdge)
+        top = bool(edges & Qt.Edge.TopEdge)
+        bottom = bool(edges & Qt.Edge.BottomEdge)
+
+        if (left and top) or (right and bottom):
+            return Qt.CursorShape.SizeFDiagCursor
+        if (right and top) or (left and bottom):
+            return Qt.CursorShape.SizeBDiagCursor
+        if left or right:
+            return Qt.CursorShape.SizeHorCursor
+        return Qt.CursorShape.SizeVerCursor
+
+    def _update_resize_cursor(self, edges: Qt.Edge | None) -> None:
+        if edges is None:
+            if self._resize_cursor_active:
+                self.unsetCursor()
+                self._resize_cursor_active = False
+        else:
+            shape = self._cursor_for_edges(edges)
+            if not self._resize_cursor_active or self.cursor().shape() != shape:
+                self.setCursor(shape)
+                self._resize_cursor_active = True
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        event_type = event.type()
+        if event_type not in (
+            QEvent.Type.MouseMove,
+            QEvent.Type.HoverMove,
+            QEvent.Type.MouseButtonPress,
+            QEvent.Type.Leave,
+        ):
+            return False
+
+        if not isinstance(watched, QWidget) or watched.window() is not self:
+            return False
+
+        if event_type == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+            search_bar = self.top_bar.search_bar
+            if (
+                search_bar.line_edit.hasFocus()
+                and watched is not search_bar
+                and not search_bar.isAncestorOf(watched)
+            ):
+                search_bar.line_edit.clearFocus()
+                if watched is not self.web_container and not self.web_container.isAncestorOf(watched):
+                    self.setFocus()
+
+        if self.isMaximized() or self.isFullScreen():
+            if self._resize_cursor_active:
+                self._update_resize_cursor(None)
+            return False
+
+        if event_type == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+            if event.button() == Qt.MouseButton.LeftButton:
+                if watched is not self.web_container and not self.web_container.isAncestorOf(watched):
+                    pos = watched.mapTo(self, event.position().toPoint())
+                    edges = self._resize_edges_at(pos)
+                    if edges is not None:
+                        handle = self.windowHandle()
+                        if handle is not None and handle.startSystemResize(edges):
+                            return True
+        elif event_type in (QEvent.Type.MouseMove, QEvent.Type.HoverMove):
+            if watched is self.web_container or self.web_container.isAncestorOf(watched):
+                if self._resize_cursor_active:
+                    self._update_resize_cursor(None)
+                return False
+            if QApplication.mouseButtons() == Qt.MouseButton.NoButton:
+                if isinstance(event, (QMouseEvent, QHoverEvent)):
+                    pos = watched.mapTo(self, event.position().toPoint())
+                    self._update_resize_cursor(self._resize_edges_at(pos))
+        elif event_type == QEvent.Type.Leave and watched is self:
+            self._update_resize_cursor(None)
+
+        return False
+
+    def resizeEvent(self, event) -> None:
+        self._pill_tooltip.hide_for()
+        super().resizeEvent(event)
+
+    def changeEvent(self, event: QEvent) -> None:
+        event_type = event.type()
+        if event_type == QEvent.Type.WindowStateChange:
+            self._pill_tooltip.hide_for()
+            self.title_bar.set_maximized(self.isMaximized())
+            self._update_appearance()
+        elif event_type == QEvent.Type.WindowDeactivate:
+            self._pill_tooltip.hide_for()
+        elif event_type == QEvent.Type.ApplicationPaletteChange:
+            self.apply_system_theme()
+        elif event_type == QEvent.Type.WindowActivate:
+            if self.menu_sidebar.isVisible():
+                self._refresh_default_browser_status()
+        super().changeEvent(event)
+
+
+    def closeEvent(self, event) -> None:
+        self._pill_tooltip.hide_for()
+        self._lifecycle_timer.stop()
+        self._tab_last_active.clear()
+        self.history_store.flush()
+        self._tracker_blocker.flush()
+        while self.web_stack.count():
+            widget = self.web_stack.widget(0)
+            self.web_stack.removeWidget(widget)
+            widget.deleteLater()
+        if self in _OPEN_WINDOWS:
+            _OPEN_WINDOWS.remove(self)
+        super().closeEvent(event)
+
+
+def _flush_shared_stores() -> None:
+    if _SHARED_TRACKER_BLOCKER is not None:
+        _SHARED_TRACKER_BLOCKER.flush()
+    for win in list(_OPEN_WINDOWS):
+        win.history_store.flush()
+
+
+def main() -> int:
+    _configure_chromium_flags()
+    app = QApplication(sys.argv)
+    app.setApplicationName("Ember Browser")
+    app.setApplicationDisplayName("Ember Browser")
+    app.setDesktopFileName("ember-browser")
+    app.aboutToQuit.connect(_flush_shared_stores)
+    app_icon = _get_app_icon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
+    args = sys.argv[1:]
+    incognito = any(arg in ("--incognito", "--private", "-i") for arg in args)
+    initial_urls = [arg for arg in args if arg and not arg.startswith("-")]
+    window = EmberWindow(incognito=incognito, initial_urls=initial_urls or None)
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
