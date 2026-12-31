@@ -2646,6 +2646,195 @@ def resolve_url(text: str, engine: SearchEngine | None = None) -> QUrl:
 
 
 @dataclass(frozen=True)
+class SearchSuggestion:
+    kind: str  # "search", "favourite", "history"
+    text: str
+    url: str = ""
+    subtitle: str = ""
+    icon_data: str = ""
+
+
+_SUGGEST_ENDPOINTS: dict[str, str] = {
+    "google": "https://suggestqueries.google.com/complete/search?client=firefox&q=%s",
+    "duckduckgo": "https://duckduckgo.com/ac/?q=%s&type=list",
+    "brave": "https://search.brave.com/api/suggest?q=%s",
+    "startpage": "https://www.startpage.com/osuggestions?q=%s",
+    "kagi": "https://kagi.com/api/autosuggest?q=%s",
+    "bing": "https://api.bing.com/osjson.aspx?query=%s",
+    "ecosia": "https://ac.ecosia.org/?q=%s&type=list",
+    "qwant": "https://api.qwant.com/v3/suggest?q=%s&locale=en_US&version=2",
+}
+
+
+def _looks_like_direct_url(text: str) -> bool:
+    stripped = text.strip().lower()
+    if not stripped or " " in stripped:
+        return False
+    if "://" in stripped:
+        return True
+    return stripped.startswith(("localhost", "127.0.0.1", "about:", "file:", "view-source:"))
+
+
+def _parse_suggest_response(raw: bytes, max_items: int = 8) -> list[str]:
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+    except (ValueError, TypeError):
+        return []
+
+    candidates: list[str] = []
+    if isinstance(data, list):
+        if len(data) >= 2 and isinstance(data[1], list):
+            for entry in data[1]:
+                if isinstance(entry, str):
+                    candidates.append(entry)
+                elif isinstance(entry, dict):
+                    val = entry.get("phrase") or entry.get("value") or entry.get("q")
+                    if isinstance(val, str):
+                        candidates.append(val)
+        else:
+            for entry in data:
+                if isinstance(entry, dict):
+                    val = entry.get("phrase") or entry.get("value")
+                    if isinstance(val, str):
+                        candidates.append(val)
+                elif isinstance(entry, str):
+                    candidates.append(entry)
+    elif isinstance(data, dict):
+        items = data.get("data", {}).get("items", []) if isinstance(data.get("data"), dict) else []
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, dict) and isinstance(entry.get("value"), str):
+                    candidates.append(entry["value"])
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        cleaned = " ".join(item.split()).strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(cleaned)
+        if len(result) >= max_items:
+            break
+    return result
+
+
+class SearchSuggestionProvider(QObject):
+    suggestions_ready = pyqtSignal(str, list)
+
+    _CACHE_MAX = 128
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._nam = QNetworkAccessManager(self)
+        self._nam.setRedirectPolicy(QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy)
+        self._active_reply: QNetworkReply | None = None
+        self._pending_query = ""
+        self._pending_engine = "google"
+        self._request_seq = 0
+        self._cache: dict[tuple[str, str], list[str]] = {}
+
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(135)
+        self._debounce.timeout.connect(self._fire_request)
+
+    def cached_for(self, query: str, engine_key: str) -> list[str] | None:
+        key = (engine_key, query.strip().lower())
+        cached = self._cache.get(key)
+        return list(cached) if cached is not None else None
+
+    def cancel(self) -> None:
+        self._debounce.stop()
+        self._pending_query = ""
+        self._request_seq += 1
+        self._abort_active_reply()
+
+    def request(self, query: str, engine_key: str) -> None:
+        cleaned = query.strip()
+        if not cleaned or _looks_like_direct_url(cleaned):
+            self.cancel()
+            return
+
+        cache_key = (engine_key, cleaned.lower())
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            self._debounce.stop()
+            self._abort_active_reply()
+            self._request_seq += 1
+            self.suggestions_ready.emit(cleaned, list(cached))
+            return
+
+        self._pending_query = cleaned
+        self._pending_engine = engine_key
+        self._debounce.start()
+
+    def _abort_active_reply(self) -> None:
+        reply = self._active_reply
+        self._active_reply = None
+        if reply is not None:
+            try:
+                reply.abort()
+            except RuntimeError:
+                pass
+
+    def _fire_request(self) -> None:
+        query = self._pending_query
+        engine_key = self._pending_engine
+        if not query:
+            return
+
+        self._abort_active_reply()
+        self._request_seq += 1
+        seq = self._request_seq
+
+        template = _SUGGEST_ENDPOINTS.get(engine_key) or _SUGGEST_ENDPOINTS["duckduckgo"]
+        url_str = template.replace("%s", quote_plus(query))
+        req = QNetworkRequest(QUrl(url_str))
+        req.setTransferTimeout(2500)
+        req.setRawHeader(
+            b"User-Agent",
+            b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        )
+        req.setRawHeader(b"Accept", b"application/json, text/plain, */*")
+
+        reply = self._nam.get(req)
+        self._active_reply = reply
+        reply.finished.connect(
+            lambda r=reply, q=query, ek=engine_key, s=seq: self._on_reply_finished(r, q, ek, s)
+        )
+
+    def _on_reply_finished(
+        self,
+        reply: QNetworkReply,
+        query: str,
+        engine_key: str,
+        seq: int,
+    ) -> None:
+        if self._active_reply is reply:
+            self._active_reply = None
+        try:
+            if seq != self._request_seq:
+                return
+            if reply.error() != QNetworkReply.NetworkError.NoError:
+                return
+            raw = bytes(reply.readAll())
+            items = _parse_suggest_response(raw, max_items=8)
+            cache_key = (engine_key, query.lower())
+            if len(self._cache) >= self._CACHE_MAX:
+                self._cache.pop(next(iter(self._cache)))
+            self._cache[cache_key] = items
+            self.suggestions_ready.emit(query, list(items))
+        finally:
+            reply.deleteLater()
+
+
+@dataclass(frozen=True)
 class ThemeColors:
     background: QColor
     toolbar_bg: QColor
@@ -3412,6 +3601,388 @@ def _hide_pill_tooltip(widget: QWidget | None = None, owner: QWidget | None = No
         tooltip.hide_for(widget)
 
 
+class SearchSuggestionsPopup(QWidget):
+    """Google-style themed search suggestions dropdown overlay (Wayland-safe)."""
+
+    suggestion_activated = pyqtSignal(object)  # SearchSuggestion
+    suggestion_filled = pyqtSignal(str)
+
+    SHADOW_PAD = 8
+    CORNER_RADIUS = 14
+    ROW_HEIGHT = 36
+    V_PAD = 6
+    FILL_BTN_WIDTH = 34
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._query = ""
+        self._items: list[SearchSuggestion] = []
+        self._selected_index = -1
+        self._hovered_index = -1
+        self._hovered_fill = False
+        self._anchor: QWidget | None = None
+
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setVisible(False)
+
+        self._font_regular = QFont(self.font())
+        self._font_regular.setPixelSize(13)
+        self._font_regular.setWeight(QFont.Weight.Normal)
+
+        self._font_medium = QFont(self.font())
+        self._font_medium.setPixelSize(13)
+        self._font_medium.setWeight(QFont.Weight.Medium)
+
+        self._font_bold = QFont(self.font())
+        self._font_bold.setPixelSize(13)
+        self._font_bold.setWeight(QFont.Weight.DemiBold)
+
+        self._font_sub = QFont(self.font())
+        self._font_sub.setPixelSize(12)
+        self._font_sub.setWeight(QFont.Weight.Normal)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        if self.isVisible():
+            self.update()
+
+    def set_suggestions(
+        self,
+        anchor: QWidget,
+        query: str,
+        items: list[SearchSuggestion],
+    ) -> None:
+        if not items:
+            self.clear_and_hide()
+            return
+        self._anchor = anchor
+        self._query = query.strip()
+        self._items = list(items)
+        self._selected_index = -1
+        self._hovered_index = -1
+        self._hovered_fill = False
+        self._update_geometry()
+        self.raise_()
+        self.setVisible(True)
+        self.update()
+
+    def reposition(self) -> None:
+        if self.isVisible() and self._anchor is not None and self._items:
+            self._update_geometry()
+            self.raise_()
+
+    def clear_and_hide(self) -> None:
+        self._items.clear()
+        self._query = ""
+        self._selected_index = -1
+        self._hovered_index = -1
+        self._hovered_fill = False
+        if self.isVisible():
+            self.setVisible(False)
+
+    def selected_suggestion(self) -> SearchSuggestion | None:
+        if 0 <= self._selected_index < len(self._items):
+            return self._items[self._selected_index]
+        return None
+
+    def first_suggestion(self) -> SearchSuggestion | None:
+        return self._items[0] if self._items else None
+
+    def step_selection(self, delta: int) -> SearchSuggestion | None:
+        count = len(self._items)
+        if count == 0:
+            return None
+        if self._selected_index < 0:
+            self._selected_index = 0 if delta > 0 else count - 1
+        else:
+            nxt = self._selected_index + delta
+            if nxt < 0 or nxt >= count:
+                self._selected_index = -1
+            else:
+                self._selected_index = nxt
+        self.update()
+        return self.selected_suggestion()
+
+    def _update_geometry(self) -> None:
+        parent = self.parentWidget()
+        anchor = self._anchor
+        if parent is None or anchor is None:
+            return
+        anchor_rect = QRect(anchor.mapTo(parent, QPoint(0, 0)), anchor.size())
+        card_w = max(240, anchor_rect.width())
+        max_card_h = max(self.ROW_HEIGHT + self.V_PAD * 2, parent.height() - anchor_rect.bottom() - 24)
+        visible_rows = min(len(self._items), max(1, (max_card_h - self.V_PAD * 2) // self.ROW_HEIGHT))
+        if visible_rows < len(self._items):
+            self._items = self._items[:visible_rows]
+        card_h = self.V_PAD * 2 + len(self._items) * self.ROW_HEIGHT
+
+        card_x = max(10, min(anchor_rect.left(), parent.width() - card_w - 10))
+        card_y = anchor_rect.bottom() + 4
+        pad = self.SHADOW_PAD
+        self.setGeometry(card_x - pad, card_y - pad, card_w + pad * 2, card_h + pad * 2)
+
+    def _card_rect(self) -> QRectF:
+        pad = float(self.SHADOW_PAD)
+        return QRectF(
+            pad + 0.5,
+            pad + 0.5,
+            self.width() - pad * 2.0 - 1.0,
+            self.height() - pad * 2.0 - 1.0,
+        )
+
+    def _row_rect(self, index: int) -> QRectF:
+        card = self._card_rect()
+        y = card.top() + self.V_PAD + index * self.ROW_HEIGHT
+        return QRectF(card.left() + 6.0, y, card.width() - 12.0, float(self.ROW_HEIGHT))
+
+    def _fill_button_rect(self, row_rect: QRectF) -> QRectF:
+        return QRectF(
+            row_rect.right() - float(self.FILL_BTN_WIDTH),
+            row_rect.top(),
+            float(self.FILL_BTN_WIDTH),
+            row_rect.height(),
+        )
+
+    def _hit_test(self, pos: QPointF) -> tuple[int, bool]:
+        for i, item in enumerate(self._items):
+            rr = self._row_rect(i)
+            if rr.contains(pos):
+                over_fill = item.kind == "search" and self._fill_button_rect(rr).contains(pos)
+                return i, over_fill
+        return -1, False
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        idx, over_fill = self._hit_test(event.position())
+        if idx != self._hovered_index or over_fill != self._hovered_fill:
+            self._hovered_index = idx
+            self._hovered_fill = over_fill
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        if self._hovered_index != -1 or self._hovered_fill:
+            self._hovered_index = -1
+            self._hovered_fill = False
+            self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            idx, over_fill = self._hit_test(event.position())
+            if 0 <= idx < len(self._items):
+                item = self._items[idx]
+                event.accept()
+                if over_fill:
+                    self.suggestion_filled.emit(item.text)
+                else:
+                    self.suggestion_activated.emit(item)
+                return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event) -> None:
+        if not self._items:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        card = self._card_rect()
+        r = float(self.CORNER_RADIUS)
+
+        # Layered drop shadow
+        is_dark = self._theme.background.lightness() < 128
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 62 if is_dark else 24))
+        painter.drawRoundedRect(card.adjusted(-2.0, 2.0, 2.0, 5.0), r + 2.0, r + 2.0)
+        painter.setBrush(QColor(0, 0, 0, 92 if is_dark else 38))
+        painter.drawRoundedRect(card.adjusted(-0.5, 1.0, 0.5, 2.5), r + 0.5, r + 0.5)
+
+        # Card surface and border
+        painter.setBrush(self._theme.toolbar_bg)
+        painter.setPen(QPen(self._theme.border, 1.0))
+        painter.drawRoundedRect(card, r, r)
+
+        query_lower = self._query.lower()
+        fm_reg = QFontMetrics(self._font_regular)
+        fm_med = QFontMetrics(self._font_medium)
+        fm_bold = QFontMetrics(self._font_bold)
+        fm_sub = QFontMetrics(self._font_sub)
+
+        for i, item in enumerate(self._items):
+            rr = self._row_rect(i)
+            is_selected = i == self._selected_index
+            is_hovered = i == self._hovered_index
+
+            if is_selected:
+                sel_bg = QColor(self._theme.accent)
+                sel_bg.setAlpha(36 if is_dark else 24)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(sel_bg)
+                painter.drawRoundedRect(rr, 8.0, 8.0)
+                # Left accent indicator bar
+                painter.setBrush(self._theme.accent)
+                painter.drawRoundedRect(
+                    QRectF(rr.left() + 1.0, rr.center().y() - 9.0, 3.0, 18.0),
+                    1.5,
+                    1.5,
+                )
+            elif is_hovered:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self._theme.button_hover)
+                painter.drawRoundedRect(rr, 8.0, 8.0)
+
+            # Left icon
+            icon_cx = rr.left() + 20.0
+            icon_cy = rr.center().y()
+            if item.kind == "search":
+                icon_color = self._theme.foreground if is_selected else self._theme.muted_foreground
+                pen = QPen(
+                    icon_color,
+                    1.45,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                gx = icon_cx - 1.1
+                gy = icon_cy - 1.1
+                painter.drawEllipse(QPointF(gx, gy), 4.2, 4.2)
+                painter.drawLine(QPointF(gx + 3.0, gy + 3.0), QPointF(gx + 6.0, gy + 6.0))
+            else:
+                icon = _base64_to_icon(item.icon_data)
+                if icon is not None and not icon.isNull():
+                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                    icon.paint(
+                        painter,
+                        QRect(int(icon_cx - 8.0), int(icon_cy - 8.0), 16, 16),
+                        Qt.AlignmentFlag.AlignCenter,
+                    )
+                elif item.kind == "favourite":
+                    star = _star_path(icon_cx, icon_cy, 6.0, 2.6)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(self._theme.accent)
+                    painter.drawPath(star)
+                else:
+                    _draw_globe_icon(painter, QPointF(icon_cx, icon_cy), self._theme.muted_foreground, radius=5.6)
+
+            text_left = rr.left() + 38.0
+            text_right = rr.right() - (float(self.FILL_BTN_WIDTH) + 4.0 if item.kind == "search" else 26.0)
+            avail_w = max(40, int(text_right - text_left))
+
+            if item.kind == "search":
+                text = item.text
+                if query_lower and text.lower().startswith(query_lower) and len(text) > len(query_lower):
+                    prefix = text[: len(query_lower)]
+                    suffix = text[len(query_lower) :]
+                    prefix_w = fm_reg.horizontalAdvance(prefix)
+                    if prefix_w >= avail_w - 10:
+                        elided = fm_reg.elidedText(text, Qt.TextElideMode.ElideRight, avail_w)
+                        painter.setFont(self._font_regular)
+                        painter.setPen(self._theme.foreground)
+                        painter.drawText(
+                            QRectF(text_left, rr.top(), float(avail_w), rr.height()),
+                            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                            elided,
+                        )
+                    else:
+                        painter.setFont(self._font_regular)
+                        painter.setPen(self._theme.foreground)
+                        painter.drawText(
+                            QRectF(text_left, rr.top(), float(prefix_w + 2), rr.height()),
+                            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                            prefix,
+                        )
+                        elided_suffix = fm_bold.elidedText(
+                            suffix,
+                            Qt.TextElideMode.ElideRight,
+                            max(10, avail_w - prefix_w),
+                        )
+                        painter.setFont(self._font_bold)
+                        painter.drawText(
+                            QRectF(text_left + prefix_w, rr.top(), float(avail_w - prefix_w), rr.height()),
+                            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                            elided_suffix,
+                        )
+                else:
+                    elided = fm_reg.elidedText(text, Qt.TextElideMode.ElideRight, avail_w)
+                    painter.setFont(self._font_regular)
+                    painter.setPen(self._theme.foreground)
+                    painter.drawText(
+                        QRectF(text_left, rr.top(), float(avail_w), rr.height()),
+                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                        elided,
+                    )
+
+                # Right-side diagonal fill-in arrow on hovered/selected search rows
+                if is_hovered or is_selected:
+                    fill_rect = self._fill_button_rect(rr)
+                    fcx = fill_rect.center().x()
+                    fcy = fill_rect.center().y()
+                    if is_hovered and self._hovered_fill:
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(self._theme.button_pressed)
+                        painter.drawEllipse(QPointF(fcx, fcy), 11.0, 11.0)
+                    arrow_color = self._theme.foreground if (is_hovered and self._hovered_fill) else self._theme.muted_foreground
+                    arrow_pen = QPen(
+                        arrow_color,
+                        1.4,
+                        Qt.PenStyle.SolidLine,
+                        Qt.PenCapStyle.RoundCap,
+                        Qt.PenJoinStyle.RoundJoin,
+                    )
+                    painter.setPen(arrow_pen)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawLine(QPointF(fcx + 3.6, fcy + 3.6), QPointF(fcx - 3.6, fcy - 3.6))
+                    painter.drawLine(QPointF(fcx - 3.6, fcy - 3.6), QPointF(fcx + 1.4, fcy - 3.6))
+                    painter.drawLine(QPointF(fcx - 3.6, fcy - 3.6), QPointF(fcx - 3.6, fcy + 1.4))
+            else:
+                # Favourite / History row: title + muted separator + URL/host
+                title = item.text
+                sub = item.subtitle
+                if sub:
+                    max_title_w = max(80, int(avail_w * 0.52))
+                    elided_title = fm_med.elidedText(title, Qt.TextElideMode.ElideRight, max_title_w)
+                    title_w = fm_med.horizontalAdvance(elided_title)
+                    painter.setFont(self._font_medium)
+                    painter.setPen(self._theme.foreground)
+                    painter.drawText(
+                        QRectF(text_left, rr.top(), float(title_w + 4), rr.height()),
+                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                        elided_title,
+                    )
+                    rem_w = avail_w - title_w
+                    if rem_w > 30:
+                        sep_sub = f" — {sub}"
+                        elided_sub = fm_sub.elidedText(sep_sub, Qt.TextElideMode.ElideRight, rem_w)
+                        painter.setFont(self._font_sub)
+                        painter.setPen(self._theme.muted_foreground)
+                        painter.drawText(
+                            QRectF(text_left + title_w, rr.top(), float(rem_w), rr.height()),
+                            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                            elided_sub,
+                        )
+                else:
+                    elided_title = fm_med.elidedText(title, Qt.TextElideMode.ElideRight, avail_w)
+                    painter.setFont(self._font_medium)
+                    painter.setPen(self._theme.foreground)
+                    painter.drawText(
+                        QRectF(text_left, rr.top(), float(avail_w), rr.height()),
+                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                        elided_title,
+                    )
+
+                if item.kind == "favourite":
+                    star = _star_path(rr.right() - 14.0, rr.center().y(), 4.8, 2.1)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(self._theme.accent)
+                    painter.drawPath(star)
+
+
 class ToolbarIconButton(QAbstractButton):
     TOOLTIPS = {
         "sidebar_left": "Shortcuts sidebar",
@@ -3715,12 +4286,16 @@ class SearchFavouriteButton(QAbstractButton):
 
 class SearchBar(QWidget):
     favourite_toggled = pyqtSignal()
+    query_edited = pyqtSignal(str)
+    focus_lost = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._theme = LIGHT_THEME
         self._hovered = False
         self._focused = False
+        self._pending_select_all = False
+        self._select_all_on_release = False
 
         self.setFixedHeight(34)
         self.setMouseTracking(True)
@@ -3737,6 +4312,7 @@ class SearchBar(QWidget):
         self.line_edit.setPlaceholderText("Search or enter address")
         self.line_edit.setMouseTracking(True)
         self.line_edit.installEventFilter(self)
+        self.line_edit.textEdited.connect(self.query_edited.emit)
 
         self.favourite_button = SearchFavouriteButton(self)
         self.favourite_button.setVisible(False)
@@ -3796,24 +4372,58 @@ class SearchBar(QWidget):
         self.update()
         super().leaveEvent(event)
 
+    def _select_all_if_focused(self) -> None:
+        if self._pending_select_all and self._focused and self.line_edit.hasFocus():
+            self._pending_select_all = False
+            self.line_edit.selectAll()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            self.line_edit.setFocus(Qt.FocusReason.MouseFocusReason)
+            if not self.line_edit.hasFocus():
+                self.line_edit.setFocus(Qt.FocusReason.MouseFocusReason)
+                self._pending_select_all = False
+                self.line_edit.selectAll()
             event.accept()
             return
         super().mousePressEvent(event)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if watched is self.line_edit:
-            if event.type() == QEvent.Type.FocusIn:
+            event_type = event.type()
+            if event_type == QEvent.Type.FocusIn:
                 self._focused = True
+                self._pending_select_all = True
+                self._select_all_on_release = True
                 self._sync_icon_color()
                 self.update()
-            elif event.type() == QEvent.Type.FocusOut:
+                QTimer.singleShot(0, self._select_all_if_focused)
+            elif event_type == QEvent.Type.FocusOut:
                 self._focused = False
+                self._pending_select_all = False
+                self._select_all_on_release = False
                 self._sync_icon_color()
                 self.update()
-            elif event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+                self.focus_lost.emit()
+            elif event_type == QEvent.Type.MouseMove and isinstance(event, QMouseEvent):
+                if event.buttons() & Qt.MouseButton.LeftButton:
+                    self._pending_select_all = False
+                    self._select_all_on_release = False
+            elif event_type == QEvent.Type.MouseButtonRelease and isinstance(event, QMouseEvent):
+                if event.button() == Qt.MouseButton.LeftButton and self._select_all_on_release:
+                    self._select_all_on_release = False
+                    if not self.line_edit.hasSelectedText():
+                        self._pending_select_all = True
+                        QTimer.singleShot(0, self._select_all_if_focused)
+            elif event_type == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+                if self._pending_select_all:
+                    self._pending_select_all = False
+                    self._select_all_on_release = False
+                    self.line_edit.selectAll()
+                else:
+                    self._select_all_on_release = False
+                handler = getattr(self.window(), "_handle_search_bar_key", None)
+                if callable(handler) and handler(event):
+                    return True
                 if event.key() == Qt.Key.Key_Escape:
                     self.line_edit.clearFocus()
                     self.window().setFocus()
@@ -8684,6 +9294,9 @@ class EmberWindow(QMainWindow):
         self._root_layout.addWidget(self.main_area, 1)
 
         self.setCentralWidget(self._root)
+        self._suggestion_provider = SearchSuggestionProvider(parent=self)
+        self._search_suggestions = SearchSuggestionsPopup(self)
+        self._typed_search_query = ""
         self._pill_tooltip = PillTooltip(self)
 
         self.title_bar.minimize_button.clicked.connect(self.showMinimized)
@@ -8705,6 +9318,11 @@ class EmberWindow(QMainWindow):
         self.top_bar.menu_button.clicked.connect(self._toggle_menu_sidebar)
         self.top_bar.search_bar.line_edit.returnPressed.connect(self._navigate_from_search)
         self.top_bar.search_bar.favourite_toggled.connect(self._toggle_current_favourite)
+        self.top_bar.search_bar.query_edited.connect(self._on_search_query_edited)
+        self.top_bar.search_bar.focus_lost.connect(self._hide_search_suggestions)
+        self._suggestion_provider.suggestions_ready.connect(self._on_remote_suggestions_ready)
+        self._search_suggestions.suggestion_activated.connect(self._on_suggestion_activated)
+        self._search_suggestions.suggestion_filled.connect(self._on_suggestion_filled)
         self.favourites_store.changed.connect(self._sync_favourite_star)
         self._tracker_blocker.tracker_blocked.connect(self._on_tracker_blocked)
         self._tracker_blocker.settings_changed.connect(self._sync_privacy_ui)
@@ -8918,6 +9536,7 @@ class EmberWindow(QMainWindow):
             widget.deleteLater()
 
     def _on_active_tab_changed(self, index: int) -> None:
+        self._hide_search_suggestions()
         now = time.monotonic()
         prev = self.current_webview()
         if prev is not None:
@@ -9043,6 +9662,8 @@ class EmberWindow(QMainWindow):
         visible = not self.shortcuts_sidebar.isVisible()
         self.shortcuts_sidebar.setVisible(visible)
         self.top_bar.sidebar_button.set_active(visible)
+        if self._search_suggestions.isVisible():
+            QTimer.singleShot(0, self._search_suggestions.reposition)
 
     def _add_current_page_to_shortcuts(self) -> None:
         view = self.current_webview()
@@ -9299,6 +9920,7 @@ class EmberWindow(QMainWindow):
             view.setUrl(QUrl(self._search_engine_store.current_engine().home_url))
 
     def _navigate_from_search(self) -> None:
+        self._hide_search_suggestions()
         view = self.current_webview()
         if view is None:
             return
@@ -9307,6 +9929,208 @@ class EmberWindow(QMainWindow):
         line_edit.clearFocus()
         view.setUrl(url)
         view.setFocus()
+
+    def _hide_search_suggestions(self) -> None:
+        self._suggestion_provider.cancel()
+        self._search_suggestions.clear_and_hide()
+
+    def _on_search_query_edited(self, text: str) -> None:
+        self._typed_search_query = text
+        stripped = text.strip()
+        if not stripped:
+            self._hide_search_suggestions()
+            return
+
+        engine_key = self._search_engine_store.current_engine().key
+        cached = self._suggestion_provider.cached_for(stripped, engine_key)
+        self._refresh_search_suggestions(stripped, cached or [])
+        if cached is None:
+            self._suggestion_provider.request(stripped, engine_key)
+        else:
+            self._suggestion_provider.cancel()
+
+    def _on_remote_suggestions_ready(self, query: str, items: list[str]) -> None:
+        if not self.top_bar.search_bar.line_edit.hasFocus():
+            return
+        if self._typed_search_query.strip() != query:
+            return
+        self._refresh_search_suggestions(query, items)
+
+    @staticmethod
+    def _format_suggestion_url(url: str) -> str:
+        parsed = urlparse(url)
+        host = parsed.netloc.removeprefix("www.")
+        path = parsed.path.rstrip("/")
+        display = f"{host}{path}" if host else url
+        if len(display) > 58:
+            display = display[:55] + "..."
+        return display
+
+    def _build_local_suggestions(self, query: str, limit: int = 3) -> list[SearchSuggestion]:
+        if self._incognito:
+            return []
+        q = query.lower()
+        scored: list[tuple[int, float, SearchSuggestion]] = []
+        seen_urls: set[str] = set()
+
+        for fav in self.favourites_store.items():
+            norm = _normalize_url(fav.url)
+            if norm in seen_urls:
+                continue
+            host = urlparse(fav.url).netloc.lower().removeprefix("www.")
+            title_l = fav.title.lower()
+            url_l = fav.url.lower()
+            score = 0
+            if host.startswith(q) or title_l.startswith(q):
+                score = 5
+            elif q in host or q in title_l or q in url_l:
+                score = 3
+            if score > 0:
+                seen_urls.add(norm)
+                scored.append(
+                    (
+                        score,
+                        0.0,
+                        SearchSuggestion(
+                            kind="favourite",
+                            text=fav.title or host or fav.url,
+                            url=fav.url,
+                            subtitle=self._format_suggestion_url(fav.url),
+                            icon_data=fav.icon_data,
+                        ),
+                    )
+                )
+
+        for entry in self.history_store.entries():
+            norm = _normalize_url(entry.url)
+            if norm in seen_urls:
+                continue
+            host = urlparse(entry.url).netloc.lower().removeprefix("www.")
+            title_l = entry.title.lower()
+            url_l = entry.url.lower()
+            score = 0
+            if host.startswith(q) or title_l.startswith(q):
+                score = 4
+            elif q in host or q in title_l or q in url_l:
+                score = 2
+            if score > 0:
+                seen_urls.add(norm)
+                scored.append(
+                    (
+                        score,
+                        entry.visited_at,
+                        SearchSuggestion(
+                            kind="history",
+                            text=entry.title or host or entry.url,
+                            url=entry.url,
+                            subtitle=self._format_suggestion_url(entry.url),
+                            icon_data=entry.icon_data,
+                        ),
+                    )
+                )
+
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in scored[:limit]]
+
+    def _refresh_search_suggestions(self, query: str, remote_queries: list[str]) -> None:
+        local = self._build_local_suggestions(query, limit=3)
+        combined: list[SearchSuggestion] = list(local)
+        seen_search: set[str] = set()
+        for q_text in remote_queries:
+            key = q_text.strip().lower()
+            if not key or key in seen_search:
+                continue
+            seen_search.add(key)
+            combined.append(SearchSuggestion(kind="search", text=q_text))
+            if len(combined) >= 8:
+                break
+
+        if not combined:
+            self._search_suggestions.clear_and_hide()
+            return
+        self._search_suggestions.set_suggestions(self.top_bar.search_bar, query, combined)
+
+    def _preview_suggestion_in_bar(self, item: SearchSuggestion | None) -> None:
+        line_edit = self.top_bar.search_bar.line_edit
+        if item is None:
+            text = self._typed_search_query
+        elif item.kind != "search" and item.url:
+            text = item.url
+        else:
+            text = item.text
+        line_edit.setText(text)
+        line_edit.setCursorPosition(len(text))
+
+    def _handle_search_bar_key(self, event: QKeyEvent) -> bool:
+        key = event.key()
+        line_edit = self.top_bar.search_bar.line_edit
+        if key == Qt.Key.Key_Down:
+            if self._search_suggestions.isVisible():
+                item = self._search_suggestions.step_selection(1)
+                self._preview_suggestion_in_bar(item)
+                return True
+            if line_edit.text().strip():
+                self._on_search_query_edited(line_edit.text())
+                return True
+            return False
+        if key == Qt.Key.Key_Up:
+            if self._search_suggestions.isVisible():
+                item = self._search_suggestions.step_selection(-1)
+                self._preview_suggestion_in_bar(item)
+                return True
+            return False
+        if key == Qt.Key.Key_Tab:
+            if self._search_suggestions.isVisible():
+                item = (
+                    self._search_suggestions.selected_suggestion()
+                    or self._search_suggestions.first_suggestion()
+                )
+                if item is not None:
+                    fill = item.url if item.kind != "search" and item.url else item.text
+                    self._on_suggestion_filled(fill)
+                    return True
+            return False
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if self._search_suggestions.isVisible():
+                item = self._search_suggestions.selected_suggestion()
+                if item is not None:
+                    self._on_suggestion_activated(item)
+                    return True
+                self._hide_search_suggestions()
+            return False
+        if key == Qt.Key.Key_Escape:
+            if self._search_suggestions.isVisible():
+                if self._search_suggestions.selected_suggestion() is not None:
+                    line_edit.setText(self._typed_search_query)
+                    line_edit.setCursorPosition(len(self._typed_search_query))
+                self._hide_search_suggestions()
+                return True
+            return False
+        return False
+
+    def _on_suggestion_activated(self, item: SearchSuggestion) -> None:
+        self._hide_search_suggestions()
+        view = self.current_webview()
+        if view is None:
+            return
+        line_edit = self.top_bar.search_bar.line_edit
+        if item.kind != "search" and item.url:
+            target_url = QUrl(item.url)
+            line_edit.setText(item.url)
+        else:
+            engine = self._search_engine_store.current_engine()
+            target_url = QUrl(engine.build_search_url(item.text))
+            line_edit.setText(item.text)
+        line_edit.clearFocus()
+        view.setUrl(target_url)
+        view.setFocus()
+
+    def _on_suggestion_filled(self, text: str) -> None:
+        line_edit = self.top_bar.search_bar.line_edit
+        line_edit.setText(text)
+        line_edit.setCursorPosition(len(text))
+        line_edit.setFocus()
+        self._on_search_query_edited(text)
 
     def _toggle_maximize(self) -> None:
         if self.isMaximized():
@@ -9348,6 +10172,7 @@ class EmberWindow(QMainWindow):
         self.menu_sidebar.set_theme_name(self._theme_store.current_preset().name)
         self.title_bar.set_theme(self._theme)
         self.top_bar.set_theme(self._theme)
+        self._search_suggestions.set_theme(self._theme)
         self._pill_tooltip.set_theme(self._theme)
         menu_qss = _menu_stylesheet(self._theme)
         if menu_qss != self._last_menu_qss:
@@ -9419,14 +10244,19 @@ class EmberWindow(QMainWindow):
 
         if event_type == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
             search_bar = self.top_bar.search_bar
-            if (
-                search_bar.line_edit.hasFocus()
-                and watched is not search_bar
-                and not search_bar.isAncestorOf(watched)
-            ):
-                search_bar.line_edit.clearFocus()
-                if watched is not self.web_container and not self.web_container.isAncestorOf(watched):
-                    self.setFocus()
+            in_search_ui = (
+                watched is search_bar
+                or search_bar.isAncestorOf(watched)
+                or watched is self._search_suggestions
+                or self._search_suggestions.isAncestorOf(watched)
+            )
+            if not in_search_ui:
+                if self._search_suggestions.isVisible():
+                    self._hide_search_suggestions()
+                if search_bar.line_edit.hasFocus():
+                    search_bar.line_edit.clearFocus()
+                    if watched is not self.web_container and not self.web_container.isAncestorOf(watched):
+                        self.setFocus()
 
         if self.isMaximized() or self.isFullScreen():
             if self._resize_cursor_active:
@@ -9458,16 +10288,19 @@ class EmberWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:
         self._pill_tooltip.hide_for()
+        self._hide_search_suggestions()
         super().resizeEvent(event)
 
     def changeEvent(self, event: QEvent) -> None:
         event_type = event.type()
         if event_type == QEvent.Type.WindowStateChange:
             self._pill_tooltip.hide_for()
+            self._hide_search_suggestions()
             self.title_bar.set_maximized(self.isMaximized())
             self._update_appearance()
         elif event_type == QEvent.Type.WindowDeactivate:
             self._pill_tooltip.hide_for()
+            self._hide_search_suggestions()
         elif event_type == QEvent.Type.ApplicationPaletteChange:
             self.apply_system_theme()
         elif event_type == QEvent.Type.WindowActivate:
@@ -9478,6 +10311,7 @@ class EmberWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._pill_tooltip.hide_for()
+        self._hide_search_suggestions()
         self._lifecycle_timer.stop()
         self._tab_last_active.clear()
         self.history_store.flush()
