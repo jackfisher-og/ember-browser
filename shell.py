@@ -3194,15 +3194,27 @@ _THEME_PRESET_MAP: dict[str, ThemePreset] = {p.key: p for p in THEME_PRESETS}
 
 class ThemeStore(QObject):
     changed = pyqtSignal(str)
+    VALID_MODES = ("system", "light", "dark")
 
     def __init__(self, path: Path = THEME_PATH, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._path = path
         self._preset_key = "default"
+        self._mode = "system"
         self._load()
 
     def preset_key(self) -> str:
         return self._preset_key
+
+    def mode(self) -> str:
+        return self._mode
+
+    def effective_dark(self, system_dark: bool) -> bool:
+        if self._mode == "light":
+            return False
+        if self._mode == "dark":
+            return True
+        return system_dark
 
     def current_preset(self) -> ThemePreset:
         return _THEME_PRESET_MAP.get(self._preset_key, THEME_PRESETS[0])
@@ -3218,6 +3230,14 @@ class ThemeStore(QObject):
         self._save()
         self.changed.emit(key)
 
+    def set_mode(self, mode: str) -> None:
+        cleaned = mode.strip().lower()
+        if cleaned not in self.VALID_MODES or cleaned == self._mode:
+            return
+        self._mode = cleaned
+        self._save()
+        self.changed.emit(self._preset_key)
+
     def _load(self) -> None:
         if not self._path.exists():
             return
@@ -3231,12 +3251,15 @@ class ThemeStore(QObject):
                 key = "ember"
             if key in _THEME_PRESET_MAP:
                 self._preset_key = key
+            mode = str(raw.get("mode", "system")).strip().lower()
+            if mode in self.VALID_MODES:
+                self._mode = mode
 
     def _save(self) -> None:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             self._path.write_text(
-                json.dumps({"preset": self._preset_key}, indent=2),
+                json.dumps({"preset": self._preset_key, "mode": self._mode}, indent=2),
                 encoding="utf-8",
             )
         except OSError:
@@ -8290,8 +8313,106 @@ class ThemePresetCard(QAbstractButton):
             painter.drawPath(check)
 
 
+class ThemeModeSelector(QWidget):
+    mode_selected = pyqtSignal(str)
+
+    OPTIONS: tuple[tuple[str, str], ...] = (
+        ("system", "System"),
+        ("light", "Light"),
+        ("dark", "Dark"),
+    )
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._mode = "system"
+        self._hovered_idx = -1
+
+        self.setFixedHeight(34)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_state(self, theme: ThemeColors, mode: str) -> None:
+        self._theme = theme
+        self._mode = mode
+        self.update()
+
+    def _segment_rect(self, index: int) -> QRectF:
+        pad = 3.0
+        inner_w = max(1.0, float(self.width()) - pad * 2.0)
+        seg_w = inner_w / len(self.OPTIONS)
+        return QRectF(pad + index * seg_w, pad, seg_w, float(self.height()) - pad * 2.0)
+
+    def _index_at(self, pos: QPointF) -> int:
+        for i in range(len(self.OPTIONS)):
+            if self._segment_rect(i).contains(pos):
+                return i
+        return -1
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        idx = self._index_at(event.position())
+        if idx != self._hovered_idx:
+            self._hovered_idx = idx
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        if self._hovered_idx != -1:
+            self._hovered_idx = -1
+            self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            idx = self._index_at(event.position())
+            if 0 <= idx < len(self.OPTIONS):
+                key = self.OPTIONS[idx][0]
+                if key != self._mode:
+                    self._mode = key
+                    self.update()
+                    self.mode_selected.emit(key)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        outer = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.search_bg)
+        painter.drawRoundedRect(outer, 10.0, 10.0)
+
+        font = QFont(self.font())
+        font.setPixelSize(12)
+        for i, (key, label) in enumerate(self.OPTIONS):
+            seg = self._segment_rect(i)
+            is_active = key == self._mode
+            is_hovered = i == self._hovered_idx
+
+            if is_active:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self._theme.accent)
+                painter.drawRoundedRect(seg, 7.0, 7.0)
+                font.setWeight(QFont.Weight.DemiBold)
+                painter.setPen(QColor("#ffffff"))
+            else:
+                if is_hovered:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(self._theme.button_hover)
+                    painter.drawRoundedRect(seg, 7.0, 7.0)
+                font.setWeight(QFont.Weight.Medium)
+                painter.setPen(self._theme.foreground if is_hovered else self._theme.muted_foreground)
+
+            painter.setFont(font)
+            painter.drawText(seg, Qt.AlignmentFlag.AlignCenter, label)
+
+
 class ThemesSidebar(QWidget):
     theme_selected = pyqtSignal(str)
+    mode_selected = pyqtSignal(str)
     close_requested = pyqtSignal()
 
     def __init__(self, store: ThemeStore, corner_radius: int = 10, parent: QWidget | None = None) -> None:
@@ -8300,6 +8421,7 @@ class ThemesSidebar(QWidget):
         self._corner_radius = corner_radius
         self._theme = LIGHT_THEME
         self._dark_mode = False
+        self._mode = "system"
         self._cards: list[ThemePresetCard] = []
 
         self.setFixedWidth(280)
@@ -8349,8 +8471,12 @@ class ThemesSidebar(QWidget):
         list_layout.setContentsMargins(10, 10, 10, 12)
         list_layout.setSpacing(8)
 
+        self._mode_selector = ThemeModeSelector(self._list_container)
+        self._mode_selector.mode_selected.connect(self.mode_selected.emit)
+        list_layout.addWidget(self._mode_selector)
+
         self._hint_label = QLabel(
-            "Themes automatically adapt to your system's light or dark appearance.",
+            "Choose System to follow your OS theme, or pick Light or Dark for any palette below.",
             self._list_container,
         )
         self._hint_label.setWordWrap(True)
@@ -8373,14 +8499,22 @@ class ThemesSidebar(QWidget):
         root_layout.addWidget(self._header_divider)
         root_layout.addWidget(self._scroll_area, 1)
 
-    def set_theme(self, theme: ThemeColors, dark_mode: bool) -> None:
+    def set_theme(self, theme: ThemeColors, dark_mode: bool, mode: str = "system") -> None:
         self._theme = theme
         self._dark_mode = dark_mode
+        self._mode = mode
         selected_key = self._store.preset_key()
 
         self._title_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
-        self._mode_label.setText("System Dark" if dark_mode else "System Light")
+        if mode == "light":
+            badge = "Light"
+        elif mode == "dark":
+            badge = "Dark"
+        else:
+            badge = "System Dark" if dark_mode else "System Light"
+        self._mode_label.setText(badge)
         self._mode_label.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
+        self._mode_selector.set_state(theme, mode)
         self._hint_label.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
         self._close_button.set_theme(theme)
         self._header_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
@@ -9307,6 +9441,7 @@ class EmberWindow(QMainWindow):
         self.themes_sidebar.setObjectName("themesSidebar")
         self.themes_sidebar.setVisible(False)
         self.themes_sidebar.theme_selected.connect(self._on_theme_selected)
+        self.themes_sidebar.mode_selected.connect(self._on_theme_mode_selected)
         self.themes_sidebar.close_requested.connect(lambda: self._set_active_sidebar(None))
 
         self.search_engine_sidebar = SearchEngineSidebar(
@@ -9778,6 +9913,9 @@ class EmberWindow(QMainWindow):
     def _on_theme_selected(self, key: str) -> None:
         self._theme_store.set_preset(key)
 
+    def _on_theme_mode_selected(self, mode: str) -> None:
+        self._theme_store.set_mode(mode)
+
     def _on_theme_store_changed(self, _key: str) -> None:
         self.apply_system_theme()
 
@@ -10218,7 +10356,8 @@ class EmberWindow(QMainWindow):
         self._applying_theme = True
         try:
             app = QGuiApplication.instance()
-            self._dark_mode = is_system_dark_mode(app) if app is not None else False
+            system_dark = is_system_dark_mode(app) if app is not None else False
+            self._dark_mode = self._theme_store.effective_dark(system_dark)
             self._theme = self._theme_store.colors_for(self._dark_mode)
             self._update_appearance()
         finally:
@@ -10237,7 +10376,7 @@ class EmberWindow(QMainWindow):
         self.history_sidebar.set_theme(self._theme)
         self.passwords_sidebar.set_theme(self._theme)
         self.privacy_sidebar.set_theme(self._theme)
-        self.themes_sidebar.set_theme(self._theme, self._dark_mode)
+        self.themes_sidebar.set_theme(self._theme, self._dark_mode, self._theme_store.mode())
         self.search_engine_sidebar.set_theme(self._theme)
         self.menu_sidebar.set_theme(self._theme)
         self.menu_sidebar.set_theme_name(self._theme_store.current_preset().name)
