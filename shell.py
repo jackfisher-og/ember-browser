@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import configparser
+import html
 import json
 import math
 import os
@@ -66,6 +67,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
+    QSplitter,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -94,6 +96,8 @@ except ImportError as exc:
 
 
 HOME_URL = "https://google.com"
+NEWTAB_URL = "ember://newtab"
+NEWTAB_NAV_MSG_PREFIX = "__EMBER_NEWTAB_NAV__:"
 _BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 APP_ICON_PATH = (
     _BUNDLE_DIR / "icon.png"
@@ -930,6 +934,7 @@ def _build_auto_auth_js(
 class EmberWebEnginePage(QWebEnginePage):
     auth_submitted = pyqtSignal(str, str, str, str)
     auto_auth_triggered = pyqtSignal(str, str)
+    newtab_navigate_requested = pyqtSignal(str)
 
     def javaScriptConsoleMessage(
         self,
@@ -938,6 +943,11 @@ class EmberWebEnginePage(QWebEnginePage):
         lineNumber: int,
         sourceID: str | None,
     ) -> None:
+        if message and message.startswith(NEWTAB_NAV_MSG_PREFIX):
+            query = message[len(NEWTAB_NAV_MSG_PREFIX):].strip()
+            if query:
+                self.newtab_navigate_requested.emit(query)
+            return
         if message and message.startswith(AUTH_MSG_PREFIX):
             raw = message[len(AUTH_MSG_PREFIX):]
             try:
@@ -1434,6 +1444,16 @@ class DownloadsStore(QObject):
                 self._save()
                 self.changed.emit()
                 return
+
+    def has_finished_downloads(self) -> bool:
+        return any(item.state != "downloading" for item in self._items)
+
+    def clear_finished(self) -> None:
+        kept = [item for item in self._items if item.state == "downloading"]
+        if len(kept) != len(self._items):
+            self._items = kept
+            self._save()
+            self.changed.emit()
 
     def _trim(self) -> None:
         if len(self._items) > self.MAX_HISTORY:
@@ -2902,11 +2922,250 @@ def _build_reader_mode_js(theme: ThemeColors) -> str:
 """
 
 
+@dataclass(frozen=True)
+class SearchBang:
+    keyword: str  # without leading "!", e.g. "yt"
+    name: str
+    home_url: str
+    search_template: str
+
+    def build_url(self, query: str) -> str:
+        cleaned = query.strip()
+        if not cleaned:
+            return self.home_url
+        return self.search_template.replace("%s", quote_plus(cleaned))
+
+
+SEARCH_BANGS: tuple[SearchBang, ...] = (
+    SearchBang("yt", "YouTube", "https://www.youtube.com", "https://www.youtube.com/results?search_query=%s"),
+    SearchBang("w", "Wikipedia", "https://en.wikipedia.org", "https://en.wikipedia.org/wiki/Special:Search?search=%s"),
+    SearchBang("gh", "GitHub", "https://github.com", "https://github.com/search?q=%s"),
+    SearchBang("r", "Reddit", "https://www.reddit.com", "https://www.reddit.com/search/?q=%s"),
+    SearchBang("mdn", "MDN Web Docs", "https://developer.mozilla.org", "https://developer.mozilla.org/en-US/search?q=%s"),
+    SearchBang("so", "Stack Overflow", "https://stackoverflow.com", "https://stackoverflow.com/search?q=%s"),
+    SearchBang("a", "Amazon", "https://www.amazon.com", "https://www.amazon.com/s?k=%s"),
+    SearchBang("maps", "Google Maps", "https://www.google.com/maps", "https://www.google.com/maps/search/%s"),
+    SearchBang("npm", "npm", "https://www.npmjs.com", "https://www.npmjs.com/search?q=%s"),
+    SearchBang("pypi", "PyPI", "https://pypi.org", "https://pypi.org/search/?q=%s"),
+    SearchBang("arch", "Arch Wiki", "https://wiki.archlinux.org", "https://wiki.archlinux.org/index.php?search=%s"),
+    SearchBang("sp", "Spotify", "https://open.spotify.com", "https://open.spotify.com/search/%s"),
+    SearchBang("g", "Google", "https://www.google.com", "https://www.google.com/search?q=%s"),
+    SearchBang("ddg", "DuckDuckGo", "https://duckduckgo.com", "https://duckduckgo.com/?q=%s"),
+)
+
+_SEARCH_BANG_MAP: dict[str, SearchBang] = {b.keyword: b for b in SEARCH_BANGS}
+
+
+def match_search_bang(text: str) -> tuple[SearchBang, str] | None:
+    stripped = text.strip()
+    if not stripped.startswith("!") or len(stripped) < 2:
+        return None
+    parts = stripped[1:].split(None, 1)
+    if not parts:
+        return None
+    bang = _SEARCH_BANG_MAP.get(parts[0].lower())
+    if bang is None:
+        return None
+    query = parts[1].strip() if len(parts) > 1 else ""
+    return bang, query
+
+
+def _build_newtab_html(
+    theme: ThemeColors,
+    engine: SearchEngine,
+    shortcuts: list[ShortcutItem],
+    favourites: list[FavouriteItem],
+    incognito: bool = False,
+) -> str:
+    tiles: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for sc in shortcuts:
+        norm = _normalize_url(sc.url)
+        if norm and norm not in seen:
+            seen.add(norm)
+            tiles.append((sc.title, sc.url, sc.icon_data))
+        if len(tiles) >= 8:
+            break
+    if len(tiles) < 8:
+        for fav in favourites:
+            norm = _normalize_url(fav.url)
+            if norm and norm not in seen:
+                seen.add(norm)
+                tiles.append((fav.title, fav.url, fav.icon_data))
+            if len(tiles) >= 8:
+                break
+
+    tile_html_parts: list[str] = []
+    for title, url, icon_data in tiles:
+        safe_title = html.escape(title[:22] or urlparse(url).netloc or url)
+        safe_url = html.escape(url, quote=True)
+        if icon_data:
+            icon_markup = f'<img src="data:image/png;base64,{html.escape(icon_data, quote=True)}" alt="">'
+        else:
+            letter = html.escape((title.strip() or urlparse(url).netloc.removeprefix("www.") or "?")[0].upper())
+            icon_markup = f'<span class="mono">{letter}</span>'
+        tile_html_parts.append(
+            f'<a class="tile" href="{safe_url}" title="{html.escape(title, quote=True)}">'
+            f'<div class="tile-icon">{icon_markup}</div>'
+            f'<div class="tile-label">{safe_title}</div>'
+            f'</a>'
+        )
+    tiles_block = (
+        f'<section class="tiles">{"".join(tile_html_parts)}</section>'
+        if tile_html_parts
+        else ""
+    )
+
+    incognito_badge = (
+        '<div class="incognito-pill">Incognito Mode · History &amp; session are not saved</div>'
+        if incognito
+        else ""
+    )
+    placeholder = html.escape(f"Search {engine.name} or enter URL")
+    prefix_js = json.dumps(NEWTAB_NAV_MSG_PREFIX)
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{"Incognito" if incognito else "New tab"}</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0; padding: 0; height: 100%;
+    background: {theme.background.name()};
+    color: {theme.foreground.name()};
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }}
+  .wrap {{
+    min-height: 100%;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    padding: 36px 24px 64px;
+    gap: 22px;
+  }}
+  .clock {{
+    font-size: 56px; font-weight: 600; letter-spacing: -1.5px;
+    line-height: 1; color: {theme.foreground.name()};
+  }}
+  .date {{
+    font-size: 13px; color: {theme.muted_foreground.name()};
+    margin-top: -12px;
+  }}
+  .incognito-pill {{
+    font-size: 12px; font-weight: 500;
+    color: {theme.accent.name()};
+    background: {theme.toolbar_bg.name()};
+    border: 1px solid {theme.tab_divider.name()};
+    border-radius: 999px;
+    padding: 5px 14px;
+  }}
+  .search-form {{
+    width: 100%; max-width: 560px;
+    display: flex; align-items: center; gap: 10px;
+    background: {theme.toolbar_bg.name()};
+    border: 1px solid {theme.border.name()};
+    border-radius: 999px;
+    padding: 10px 18px;
+    transition: border-color 0.15s ease;
+  }}
+  .search-form:focus-within {{
+    border-color: {theme.accent.name()};
+    box-shadow: 0 0 0 2px {theme.accent.name()}33;
+  }}
+  .search-icon {{
+    width: 16px; height: 16px; flex: 0 0 16px;
+    color: {theme.muted_foreground.name()};
+  }}
+  .search-input {{
+    flex: 1; border: none; outline: none;
+    background: transparent;
+    color: {theme.foreground.name()};
+    font-size: 14px;
+  }}
+  .search-input::placeholder {{ color: {theme.muted_foreground.name()}; }}
+  .tiles {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(84px, 92px));
+    justify-content: center;
+    gap: 12px;
+    width: 100%; max-width: 560px;
+    margin-top: 6px;
+  }}
+  .tile {{
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    padding: 12px 8px;
+    border-radius: 12px;
+    text-decoration: none;
+    color: {theme.foreground.name()};
+    background: transparent;
+    transition: background 0.12s ease;
+  }}
+  .tile:hover {{ background: {theme.toolbar_bg.name()}; }}
+  .tile-icon {{
+    width: 44px; height: 44px;
+    border-radius: 12px;
+    background: {theme.toolbar_bg.name()};
+    border: 1px solid {theme.tab_divider.name()};
+    display: flex; align-items: center; justify-content: center;
+  }}
+  .tile-icon img {{ width: 22px; height: 22px; object-fit: contain; }}
+  .mono {{ font-size: 17px; font-weight: 700; color: {theme.accent.name()}; }}
+  .tile-label {{
+    font-size: 11px; color: {theme.muted_foreground.name()};
+    max-width: 82px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    text-align: center;
+  }}
+</style>
+</head>
+<body>
+  <main class="wrap">
+    <div id="clock" class="clock"></div>
+    <div id="date" class="date"></div>
+    {incognito_badge}
+    <form id="sf" class="search-form" autocomplete="off">
+      <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+      </svg>
+      <input id="si" class="search-input" type="text" placeholder="{placeholder}" autofocus>
+    </form>
+    {tiles_block}
+  </main>
+<script>
+(function() {{
+  const PREFIX = {prefix_js};
+  const clockEl = document.getElementById("clock");
+  const dateEl = document.getElementById("date");
+  function tick() {{
+    const now = new Date();
+    clockEl.textContent = now.toLocaleTimeString([], {{ hour: "2-digit", minute: "2-digit" }});
+    dateEl.textContent = now.toLocaleDateString([], {{ weekday: "long", month: "long", day: "numeric" }});
+  }}
+  tick();
+  setInterval(tick, 15000);
+  const input = document.getElementById("si");
+  document.getElementById("sf").addEventListener("submit", function(ev) {{
+    ev.preventDefault();
+    const q = (input.value || "").trim();
+    if (q) console.debug(PREFIX + q);
+  }});
+}})();
+</script>
+</body>
+</html>"""
+
+
 def resolve_url(text: str, engine: SearchEngine | None = None) -> QUrl:
     active_engine = engine or SEARCH_ENGINES[0]
     stripped = text.strip()
     if not stripped:
-        return QUrl(active_engine.home_url)
+        return QUrl(NEWTAB_URL)
+    bang_match = match_search_bang(stripped)
+    if bang_match is not None:
+        bang, bang_query = bang_match
+        return QUrl(bang.build_url(bang_query))
     if " " not in stripped:
         if "://" in stripped:
             return QUrl(stripped)
@@ -4773,7 +5032,23 @@ class SearchSuggestionsPopup(QWidget):
             # Left icon
             icon_cx = rr.left() + 20.0
             icon_cy = rr.center().y()
-            if item.kind == "search":
+            if item.kind == "bang":
+                badge_text = item.icon_data or "!"
+                badge_font = QFont(self.font())
+                badge_font.setPixelSize(11)
+                badge_font.setWeight(QFont.Weight.DemiBold)
+                badge_w = max(34, QFontMetrics(badge_font).horizontalAdvance(badge_text) + 12)
+                badge_rect = QRectF(rr.left() + 10.0, rr.center().y() - 10.0, float(badge_w), 20.0)
+                badge_bg = QColor(self._theme.accent)
+                badge_bg.setAlpha(40 if is_dark else 26)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(badge_bg)
+                painter.drawRoundedRect(badge_rect, 10.0, 10.0)
+                painter.setFont(badge_font)
+                painter.setPen(self._theme.accent)
+                painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
+                text_left = badge_rect.right() + 10.0
+            elif item.kind == "search":
                 icon_color = self._theme.foreground if is_selected else self._theme.muted_foreground
                 pen = QPen(
                     icon_color,
@@ -4788,6 +5063,7 @@ class SearchSuggestionsPopup(QWidget):
                 gy = icon_cy - 1.1
                 painter.drawEllipse(QPointF(gx, gy), 4.2, 4.2)
                 painter.drawLine(QPointF(gx + 3.0, gy + 3.0), QPointF(gx + 6.0, gy + 6.0))
+                text_left = rr.left() + 38.0
             else:
                 icon = _base64_to_icon(item.icon_data)
                 if icon is not None and not icon.isNull():
@@ -4804,8 +5080,8 @@ class SearchSuggestionsPopup(QWidget):
                     painter.drawPath(star)
                 else:
                     _draw_globe_icon(painter, QPointF(icon_cx, icon_cy), self._theme.muted_foreground, radius=5.6)
+                text_left = rr.left() + 38.0
 
-            text_left = rr.left() + 38.0
             text_right = rr.right() - (float(self.FILL_BTN_WIDTH) + 4.0 if item.kind == "search" else 26.0)
             avail_w = max(40, int(text_right - text_left))
 
@@ -5772,6 +6048,7 @@ class TitleBar(QWidget):
 
         self._tabs: list[BrowserTab] = []
         self._active_index = -1
+        self._split_partner_index: int | None = None
         self._hovered_tab: int | None = None
         self._hovered_close: int | None = None
         self._pressed_close: int | None = None
@@ -5861,6 +6138,11 @@ class TitleBar(QWidget):
             if self._tabs[index].sleeping != sleeping:
                 self._tabs[index].sleeping = sleeping
                 self.update()
+
+    def set_split_partner(self, index: int | None) -> None:
+        if self._split_partner_index != index:
+            self._split_partner_index = index
+            self.update()
 
     def move_tab(self, from_index: int, to_index: int) -> None:
         if (
@@ -6185,6 +6467,20 @@ class TitleBar(QWidget):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(self._theme.tab_hover_bg)
                 painter.drawRoundedRect(hover_rect, 8.0, 8.0)
+
+            if i == self._split_partner_index:
+                split_bg = QColor(self._theme.accent)
+                split_bg.setAlpha(28)
+                split_rect = QRectF(rect.left() + 3.0, rect.top() + 2.0, rect.width() - 6.0, rect.height() - 6.0)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(split_bg)
+                painter.drawRoundedRect(split_rect, 8.0, 8.0)
+                painter.setBrush(self._theme.accent)
+                painter.drawRoundedRect(
+                    QRectF(rect.left() + 10.0, rect.bottom() - 3.5, max(8.0, rect.width() - 20.0), 2.5),
+                    1.25,
+                    1.25,
+                )
 
             self._draw_tab_content(painter, i, rect)
 
@@ -6514,25 +6810,146 @@ class _LoadProgressOverlay(QWidget):
         painter.drawRoundedRect(QRectF(0.0, 0.0, w, float(self.height())), 1.0, 1.0)
 
 
+class _SplitPaneFrame(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._active = False
+        self._view: QWidget | None = None
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(2, 2, 2, 2)
+        self._layout.setSpacing(0)
+
+    def view(self) -> QWidget | None:
+        return self._view
+
+    def set_view(self, view: QWidget) -> None:
+        self.take_view()
+        self._view = view
+        self._layout.addWidget(view)
+        view.show()
+
+    def take_view(self) -> QWidget | None:
+        view = self._view
+        self._view = None
+        if view is not None:
+            self._layout.removeWidget(view)
+        return view
+
+    def set_state(self, theme: ThemeColors, active: bool) -> None:
+        self._theme = theme
+        self._active = active
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self._active:
+            rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+            painter.setPen(QPen(self._theme.accent, 2.0))
+        else:
+            rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+            painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.background)
+        painter.drawRoundedRect(rect, 7.0, 7.0)
+
+
 class WebViewContainer(QWidget):
     def __init__(self, corner_radius: int = 10, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._corner_radius = corner_radius
         self._theme = LIGHT_THEME
+        self._is_split = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(1, 1, 1, 1)
         layout.setSpacing(0)
 
-        self.web_stack = QStackedWidget(self)
-        self.web_stack.installEventFilter(self)
-        layout.addWidget(self.web_stack)
+        self._mode_stack = QStackedWidget(self)
+        self._mode_stack.installEventFilter(self)
+        layout.addWidget(self._mode_stack)
+
+        self.web_stack = QStackedWidget(self._mode_stack)
+        self._mode_stack.addWidget(self.web_stack)
+
+        self._splitter = QSplitter(Qt.Orientation.Horizontal, self._mode_stack)
+        self._splitter.setHandleWidth(6)
+        self._splitter.setChildrenCollapsible(False)
+        self._left_pane = _SplitPaneFrame(self._splitter)
+        self._right_pane = _SplitPaneFrame(self._splitter)
+        self._splitter.addWidget(self._left_pane)
+        self._splitter.addWidget(self._right_pane)
+        self._mode_stack.addWidget(self._splitter)
+        self._mode_stack.setCurrentWidget(self.web_stack)
 
         self._progress_bar = _LoadProgressOverlay(self)
+
+    def is_split(self) -> bool:
+        return self._is_split
+
+    def split_views(self) -> tuple[QWidget | None, QWidget | None]:
+        if not self._is_split:
+            return None, None
+        return self._left_pane.view(), self._right_pane.view()
+
+    def enter_split(self, left_view: QWidget, right_view: QWidget, active_view: QWidget) -> None:
+        if left_view is right_view:
+            return
+        if self._is_split:
+            self._left_pane.take_view()
+            self._right_pane.take_view()
+        if self.web_stack.indexOf(left_view) >= 0:
+            self.web_stack.removeWidget(left_view)
+        if self.web_stack.indexOf(right_view) >= 0:
+            self.web_stack.removeWidget(right_view)
+        self._left_pane.set_view(left_view)
+        self._right_pane.set_view(right_view)
+        self._is_split = True
+        self._mode_stack.setCurrentWidget(self._splitter)
+        half = max(200, self.width() // 2)
+        self._splitter.setSizes([half, half])
+        self.set_split_active(active_view)
+        self._apply_stack_mask()
+
+    def set_split_active(self, active_view: QWidget | None) -> None:
+        self._left_pane.set_state(self._theme, active_view is self._left_pane.view())
+        self._right_pane.set_state(self._theme, active_view is self._right_pane.view())
+
+    def swap_split(self) -> tuple[QWidget | None, QWidget | None]:
+        if not self._is_split:
+            return None, None
+        left = self._left_pane.take_view()
+        right = self._right_pane.take_view()
+        if right is not None:
+            self._left_pane.set_view(right)
+        if left is not None:
+            self._right_pane.set_view(left)
+        return self._left_pane.view(), self._right_pane.view()
+
+    def exit_split(self, ordered_views: list[QWidget], current_view: QWidget | None) -> None:
+        if not self._is_split:
+            return
+        self._left_pane.take_view()
+        self._right_pane.take_view()
+        self._is_split = False
+        while self.web_stack.count():
+            self.web_stack.removeWidget(self.web_stack.widget(0))
+        for view in ordered_views:
+            self.web_stack.addWidget(view)
+        if current_view is not None and self.web_stack.indexOf(current_view) >= 0:
+            self.web_stack.setCurrentWidget(current_view)
+        self._mode_stack.setCurrentWidget(self.web_stack)
+        self._apply_stack_mask()
 
     def set_theme(self, theme: ThemeColors) -> None:
         self._theme = theme
         self._progress_bar.set_theme(theme)
+        self._splitter.setStyleSheet(
+            f"QSplitter {{ background: {theme.toolbar_bg.name()}; }} "
+            f"QSplitter::handle {{ background: {theme.toolbar_bg.name()}; }}"
+        )
+        self._left_pane.set_state(theme, self._left_pane._active)
+        self._right_pane.set_state(theme, self._right_pane._active)
         self.update()
 
     def set_load_progress(self, progress: int) -> None:
@@ -6548,14 +6965,14 @@ class WebViewContainer(QWidget):
         self._sync_progress_geometry()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if watched is self.web_stack and event.type() == QEvent.Type.Resize:
+        if watched is self._mode_stack and event.type() == QEvent.Type.Resize:
             self._apply_stack_mask()
         return super().eventFilter(watched, event)
 
     def _apply_stack_mask(self) -> None:
-        rect = self.web_stack.rect()
+        rect = self._mode_stack.rect()
         if rect.width() <= 0 or rect.height() <= 0:
-            self.web_stack.clearMask()
+            self._mode_stack.clearMask()
             return
 
         w = float(rect.width())
@@ -6564,7 +6981,7 @@ class WebViewContainer(QWidget):
 
         path = QPainterPath()
         path.addRoundedRect(QRectF(0.0, 0.0, w, h), r, r)
-        self.web_stack.setMask(QRegion(path.toFillPolygon().toPolygon()))
+        self._mode_stack.setMask(QRegion(path.toFillPolygon().toPolygon()))
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -6968,6 +7385,7 @@ class FavouritesSidebar(QWidget):
 
 class DownloadRowWidget(QWidget):
     open_requested = pyqtSignal(str)
+    show_in_folder_requested = pyqtSignal(str)
     cancel_requested = pyqtSignal(str)
     remove_requested = pyqtSignal(str)
 
@@ -6977,8 +7395,10 @@ class DownloadRowWidget(QWidget):
         self._theme = theme
         self._hovered = False
         self._hovered_action = False
+        self._hovered_folder = False
         self._pressed = False
         self._pressed_action = False
+        self._pressed_folder = False
         self._indeterminate_phase = 0.0
 
         self.setFixedHeight(60)
@@ -7000,14 +7420,25 @@ class DownloadRowWidget(QWidget):
     def _show_action_button(self) -> bool:
         return self._is_downloading() or self._hovered
 
+    def _show_folder_button(self) -> bool:
+        return self._hovered and self._item.state == "completed" and bool(self._item.file_path)
+
     def _action_rect(self) -> QRectF:
         size = 24.0
         return QRectF(self.width() - size - 6.0, (self.height() - size) / 2.0, size, size)
+
+    def _folder_rect(self) -> QRectF:
+        action = self._action_rect()
+        size = 24.0
+        return QRectF(action.left() - size - 2.0, (self.height() - size) / 2.0, size, size)
 
     def _sync_cursor_and_tooltip(self) -> None:
         if self._hovered_action:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
             self.setToolTip("Cancel download" if self._is_downloading() else "Remove from list")
+        elif self._hovered_folder:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setToolTip("Show in folder")
         elif self._item.state == "completed" and self._item.file_path:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
             self.setToolTip(self._item.file_path)
@@ -7024,24 +7455,32 @@ class DownloadRowWidget(QWidget):
     def leaveEvent(self, event: QEvent) -> None:
         self._hovered = False
         self._hovered_action = False
+        self._hovered_folder = False
         self._pressed = False
         self._pressed_action = False
+        self._pressed_folder = False
         self._sync_cursor_and_tooltip()
         self.update()
         super().leaveEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        over_action = self._show_action_button() and self._action_rect().contains(event.position())
-        if over_action != self._hovered_action:
+        pos = event.position()
+        over_action = self._show_action_button() and self._action_rect().contains(pos)
+        over_folder = self._show_folder_button() and self._folder_rect().contains(pos)
+        if over_action != self._hovered_action or over_folder != self._hovered_folder:
             self._hovered_action = over_action
+            self._hovered_folder = over_folder
             self._sync_cursor_and_tooltip()
             self.update()
         super().mouseMoveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            if self._show_action_button() and self._action_rect().contains(event.position()):
+            pos = event.position()
+            if self._show_action_button() and self._action_rect().contains(pos):
                 self._pressed_action = True
+            elif self._show_folder_button() and self._folder_rect().contains(pos):
+                self._pressed_folder = True
             elif self._item.state == "completed" and self._item.file_path:
                 self._pressed = True
             self.update()
@@ -7051,12 +7490,16 @@ class DownloadRowWidget(QWidget):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            in_action = self._show_action_button() and self._action_rect().contains(event.position())
-            in_row = self.rect().contains(event.position().toPoint())
+            pos = event.position()
+            in_action = self._show_action_button() and self._action_rect().contains(pos)
+            in_folder = self._show_folder_button() and self._folder_rect().contains(pos)
+            in_row = self.rect().contains(pos.toPoint())
             was_action = self._pressed_action
+            was_folder = self._pressed_folder
             was_row = self._pressed
             self._pressed = False
             self._pressed_action = False
+            self._pressed_folder = False
             self.update()
 
             if was_action and in_action:
@@ -7064,7 +7507,9 @@ class DownloadRowWidget(QWidget):
                     self.cancel_requested.emit(self._item.id)
                 else:
                     self.remove_requested.emit(self._item.id)
-            elif was_row and in_row and not in_action and self._item.state == "completed":
+            elif was_folder and in_folder:
+                self.show_in_folder_requested.emit(self._item.file_path)
+            elif was_row and in_row and not in_action and not in_folder and self._item.state == "completed":
                 self.open_requested.emit(self._item.file_path)
             event.accept()
             return
@@ -7106,9 +7551,16 @@ class DownloadRowWidget(QWidget):
         _draw_filetype_icon(painter, icon_rect, self._item.filename, self._theme)
 
         show_action = self._show_action_button()
+        show_folder = self._show_folder_button()
         action_rect = self._action_rect()
+        folder_rect = self._folder_rect()
         text_left = 46.0
-        text_right = (action_rect.left() - 8.0) if show_action else (self.width() - 10.0)
+        if show_folder:
+            text_right = folder_rect.left() - 6.0
+        elif show_action:
+            text_right = action_rect.left() - 8.0
+        else:
+            text_right = self.width() - 10.0
         text_width = max(0, int(text_right - text_left))
 
         if text_width > 0:
@@ -7191,6 +7643,37 @@ class DownloadRowWidget(QWidget):
                     details_elided,
                 )
 
+        if show_folder:
+            if self._pressed_folder:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self._theme.button_pressed)
+                painter.drawEllipse(folder_rect)
+            elif self._hovered_folder:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self._theme.button_hover)
+                painter.drawEllipse(folder_rect)
+
+            fpen = QPen(
+                self._theme.foreground if self._hovered_folder else self._theme.muted_foreground,
+                1.3,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+            painter.setPen(fpen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            fcx = folder_rect.center().x()
+            fcy = folder_rect.center().y()
+            folder_path = QPainterPath()
+            folder_path.moveTo(fcx - 5.2, fcy - 3.6)
+            folder_path.lineTo(fcx - 1.2, fcy - 3.6)
+            folder_path.lineTo(fcx + 0.2, fcy - 2.2)
+            folder_path.lineTo(fcx + 5.2, fcy - 2.2)
+            folder_path.lineTo(fcx + 5.2, fcy + 4.0)
+            folder_path.lineTo(fcx - 5.2, fcy + 4.0)
+            folder_path.closeSubpath()
+            painter.drawPath(folder_path)
+
         if show_action:
             if self._pressed_action:
                 painter.setPen(Qt.PenStyle.NoPen)
@@ -7217,6 +7700,7 @@ class DownloadRowWidget(QWidget):
 
 class DownloadsSidebar(QWidget):
     open_requested = pyqtSignal(str)
+    show_in_folder_requested = pyqtSignal(str)
     close_requested = pyqtSignal()
 
     def __init__(self, store: DownloadsStore, corner_radius: int = 10, parent: QWidget | None = None) -> None:
@@ -7240,7 +7724,7 @@ class DownloadsSidebar(QWidget):
         header.setMouseTracking(True)
         header_layout = QHBoxLayout(header)
         header_layout.setContentsMargins(14, 0, 10, 0)
-        header_layout.setSpacing(8)
+        header_layout.setSpacing(6)
 
         self._title_label = QLabel("Downloads", header)
         title_font = QFont(self._title_label.font())
@@ -7248,10 +7732,18 @@ class DownloadsSidebar(QWidget):
         title_font.setWeight(QFont.Weight.DemiBold)
         self._title_label.setFont(title_font)
 
+        self._clear_finished_btn = QPushButton("Clear", header)
+        self._clear_finished_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._clear_finished_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clear_finished_btn.setToolTip("Clear finished downloads")
+        self._clear_finished_btn.setVisible(False)
+        self._clear_finished_btn.clicked.connect(self._store.clear_finished)
+
         self._close_button = SidebarCloseButton("Close downloads", header)
         self._close_button.clicked.connect(self.close_requested.emit)
 
         header_layout.addWidget(self._title_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        header_layout.addWidget(self._clear_finished_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         header_layout.addWidget(self._close_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._header_divider = QWidget(self)
@@ -7304,6 +7796,23 @@ class DownloadsSidebar(QWidget):
     def set_theme(self, theme: ThemeColors) -> None:
         self._theme = theme
         self._title_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._clear_finished_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background: transparent;
+                color: {theme.muted_foreground.name()};
+                border: 1px solid {theme.tab_divider.name()};
+                border-radius: 10px;
+                padding: 3px 9px;
+                font-size: 11px;
+                font-weight: 500;
+            }}
+            QPushButton:hover {{
+                background-color: {theme.search_hover_bg.name()};
+                color: {theme.foreground.name()};
+            }}
+            """
+        )
         self._close_button.set_theme(theme)
         self._header_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
         self._scroll_area.viewport().setStyleSheet("background: transparent;")
@@ -7364,6 +7873,7 @@ class DownloadsSidebar(QWidget):
                 widget.deleteLater()
 
         downloads = self._store.items()
+        self._clear_finished_btn.setVisible(self._store.has_finished_downloads())
         if not downloads:
             empty_label = QLabel(
                 "No recent downloads.",
@@ -7383,6 +7893,7 @@ class DownloadsSidebar(QWidget):
         for dl in downloads:
             row = DownloadRowWidget(dl, self._theme, self._list_container)
             row.open_requested.connect(self.open_requested.emit)
+            row.show_in_folder_requested.connect(self.show_in_folder_requested.emit)
             row.cancel_requested.connect(self._store.cancel)
             row.remove_requested.connect(self._store.remove)
             self._rows[dl.id] = row
@@ -8488,6 +8999,7 @@ class MenuSidebar(QWidget):
     save_page_requested = pyqtSignal()
     view_source_requested = pyqtSignal()
     find_in_page_requested = pyqtSignal()
+    split_view_requested = pyqtSignal()
     devtools_requested = pyqtSignal()
     reload_requested = pyqtSignal()
     quit_requested = pyqtSignal()
@@ -8615,6 +9127,7 @@ class MenuSidebar(QWidget):
         tools_card = MenuCard(self._body)
         self._cards.append(tools_card)
         self._add_card_row(tools_card, "zoom", "Find in page", shortcut="Ctrl+F", signal=self.find_in_page_requested)
+        self._add_card_row(tools_card, "new_window", "Split view", shortcut="Ctrl+Shift+L", signal=self.split_view_requested)
         self._add_card_row(tools_card, "print", "Print", shortcut="Ctrl+P", signal=self.print_requested)
         self._add_card_row(tools_card, "save", "Save page", shortcut="Ctrl+S", signal=self.save_page_requested)
         self._add_card_row(tools_card, "source", "View page source", shortcut="Ctrl+U", signal=self.view_source_requested)
@@ -10757,6 +11270,9 @@ class EmberWindow(QMainWindow):
         self._last_prompt_at = 0.0
         self._auto_auth_attempts: dict[tuple[str, int, str], float] = {}
         self._blocked_by_host: dict[str, dict[tuple[str, str], int]] = {}
+        self._tab_views: list[EmberWebEngineView] = []
+        self._current_view: EmberWebEngineView | None = None
+        self._newtab_views: set[QWebEngineView] = set()
         self._tab_last_active: dict[QWebEngineView, float] = {}
         self._closed_tabs: list[tuple[str, str]] = []
         self._lazy_urls: dict[QWebEngineView, str] = {}
@@ -10855,6 +11371,7 @@ class EmberWindow(QMainWindow):
         self.downloads_sidebar.setObjectName("downloadsSidebar")
         self.downloads_sidebar.setVisible(False)
         self.downloads_sidebar.open_requested.connect(self._open_downloaded_file)
+        self.downloads_sidebar.show_in_folder_requested.connect(self._show_downloaded_in_folder)
         self.downloads_sidebar.close_requested.connect(lambda: self._set_active_sidebar(None))
 
         self.history_sidebar = HistorySidebar(
@@ -10935,6 +11452,7 @@ class EmberWindow(QMainWindow):
         self.menu_sidebar.save_page_requested.connect(self._save_current_page)
         self.menu_sidebar.view_source_requested.connect(self._view_page_source)
         self.menu_sidebar.find_in_page_requested.connect(self._open_find_bar)
+        self.menu_sidebar.split_view_requested.connect(self._toggle_split_view)
         self.menu_sidebar.devtools_requested.connect(self._toggle_devtools)
         self.menu_sidebar.reload_requested.connect(self._reload_page)
         self.menu_sidebar.quit_requested.connect(self.close)
@@ -10999,10 +11517,13 @@ class EmberWindow(QMainWindow):
         self._search_suggestions.suggestion_activated.connect(self._on_suggestion_activated)
         self._search_suggestions.suggestion_filled.connect(self._on_suggestion_filled)
         self.favourites_store.changed.connect(self._sync_favourite_star)
+        self.favourites_store.changed.connect(self._refresh_open_newtabs)
+        self.shortcuts_store.changed.connect(self._refresh_open_newtabs)
         self._tracker_blocker.tracker_blocked.connect(self._on_tracker_blocked)
         self._tracker_blocker.settings_changed.connect(self._sync_privacy_ui)
         self._theme_store.changed.connect(self._on_theme_store_changed)
         self._search_engine_store.changed.connect(self._sync_search_engine_ui)
+        self._search_engine_store.changed.connect(self._refresh_open_newtabs)
         self.menu_sidebar.set_tracker_blocking_status(self._tracker_blocker.is_enabled())
         self._sync_search_engine_ui()
 
@@ -11054,7 +11575,7 @@ class EmberWindow(QMainWindow):
                 self._skip_next_tab_home = False
             if is_pinned:
                 idx = self.title_bar.set_tab_pinned(idx, True)
-            widget = self.web_stack.widget(idx)
+            widget = self._view_at(idx)
             if isinstance(widget, QWebEngineView):
                 if i == target_active:
                     widget.setUrl(QUrl(url))
@@ -11096,6 +11617,7 @@ class EmberWindow(QMainWindow):
             ("Ctrl+Shift+R", self._hard_reload_page),
             ("F12", self._toggle_devtools),
             ("Ctrl+Shift+I", self._toggle_devtools),
+            ("Ctrl+Shift+L", self._toggle_split_view),
             ("Ctrl+Q", self.close),
         ]
         for n in range(1, 10):
@@ -11111,9 +11633,62 @@ class EmberWindow(QMainWindow):
             lambda: self._exit_video_fullscreen(trigger_page=True)
         )
 
+    def _view_at(self, index: int) -> EmberWebEngineView | None:
+        if 0 <= index < len(self._tab_views):
+            return self._tab_views[index]
+        return None
+
+    def _index_of_view(self, view: QWidget | None) -> int:
+        if view is None:
+            return -1
+        for i, v in enumerate(self._tab_views):
+            if v is view:
+                return i
+        return -1
+
     def current_webview(self) -> QWebEngineView | None:
+        if self._current_view is not None and self._current_view in self._tab_views:
+            return self._current_view
         widget = self.web_stack.currentWidget()
         return widget if isinstance(widget, QWebEngineView) else None
+
+    def _load_newtab_page(self, view: QWebEngineView) -> None:
+        self._newtab_views.add(view)
+        self._reader_tabs.discard(view)
+        html_doc = _build_newtab_html(
+            self._theme,
+            self._search_engine_store.current_engine(),
+            self.shortcuts_store.items(),
+            self.favourites_store.items(),
+            incognito=self._incognito,
+        )
+        view.setHtml(html_doc, QUrl(NEWTAB_URL))
+        idx = self._index_of_view(view)
+        if idx >= 0:
+            self.title_bar.set_tab_title(idx, "Incognito" if self._incognito else "New tab")
+            self.title_bar.set_tab_icon(idx, QIcon())
+        if view is self.current_webview():
+            line_edit = self.top_bar.search_bar.line_edit
+            if not line_edit.hasFocus():
+                line_edit.clear()
+            self.top_bar.search_bar.set_site_security("")
+            self.top_bar.search_bar.set_reader_mode(False)
+
+    def _refresh_open_newtabs(self) -> None:
+        for view in list(self._newtab_views):
+            if view in self._tab_views:
+                self._load_newtab_page(view)
+            else:
+                self._newtab_views.discard(view)
+
+    def _on_newtab_navigate(self, view: QWebEngineView, query: str) -> None:
+        self._newtab_views.discard(view)
+        url = resolve_url(query, self._search_engine_store.current_engine())
+        if url.toString() == NEWTAB_URL:
+            self._load_newtab_page(view)
+            return
+        view.setUrl(url)
+        view.setFocus()
 
     def _on_tab_added(self, _index: int) -> None:
         view = EmberWebEngineView(self.web_stack)
@@ -11124,6 +11699,9 @@ class EmberWindow(QMainWindow):
         )
         page.auto_auth_triggered.connect(
             lambda step, origin, v=view: self._on_auto_auth_triggered(v, step, origin)
+        )
+        page.newtab_navigate_requested.connect(
+            lambda q, v=view: self._on_newtab_navigate(v, q)
         )
         page.newWindowRequested.connect(self._on_new_window_requested)
         page.windowCloseRequested.connect(lambda v=view: self._on_page_close_requested(v))
@@ -11142,10 +11720,11 @@ class EmberWindow(QMainWindow):
         view.loadStarted.connect(lambda v=view: self._on_view_load_started(v))
         view.loadProgress.connect(lambda p, v=view: self._on_view_load_progress(v, p))
         view.loadFinished.connect(lambda ok, v=view: self._on_view_load_finished(v, ok))
+        self._tab_views.append(view)
         self._tab_last_active[view] = time.monotonic()
         self.web_stack.addWidget(view)
         if not self._skip_next_tab_home:
-            view.setUrl(QUrl(self._search_engine_store.current_engine().home_url))
+            self._load_newtab_page(view)
 
     def _on_new_window_requested(self, request: QWebEngineNewWindowRequest) -> None:
         dest = request.destination()
@@ -11156,18 +11735,15 @@ class EmberWindow(QMainWindow):
         finally:
             self._skip_next_tab_home = False
 
-        widget = self.web_stack.widget(idx)
+        widget = self._view_at(idx)
         if isinstance(widget, QWebEngineView):
             page = widget.page()
             if page is not None:
                 request.openIn(page)
 
     def _on_page_close_requested(self, view: QWebEngineView) -> None:
-        try:
-            idx = self.web_stack.indexOf(view)
-        except RuntimeError:
-            return
-        if idx >= 0 and self.web_stack.count() > 1:
+        idx = self._index_of_view(view)
+        if idx >= 0 and len(self._tab_views) > 1:
             self.title_bar.close_tab(idx)
 
     def _on_auto_auth_triggered(self, view: QWebEngineView, step: str, origin: str) -> None:
@@ -11182,10 +11758,7 @@ class EmberWindow(QMainWindow):
     def _try_auto_authenticate(self, view: QWebEngineView, url: QUrl) -> None:
         if self._incognito:
             return
-        try:
-            if self.web_stack.indexOf(view) < 0:
-                return
-        except RuntimeError:
+        if self._index_of_view(view) < 0:
             return
         url_str = url.toString().strip()
         if not url_str:
@@ -11253,51 +11826,156 @@ class EmberWindow(QMainWindow):
                 final_user, final_pw = dialog.credentials()
                 if final_pw:
                     icon = None
-                    try:
-                        if self.web_stack.indexOf(view) >= 0:
-                            icon = view.icon()
-                    except RuntimeError:
-                        pass
+                    if self._index_of_view(view) >= 0:
+                        icon = view.icon()
                     self.passwords_store.save_entry(site, origin, final_user, final_pw, icon)
         finally:
             self._password_prompt_open = False
 
-    def _on_tab_closed(self, index: int) -> None:
-        widget = self.web_stack.widget(index)
-        if widget is not None:
-            if isinstance(widget, QWebEngineView):
-                lazy_url = self._lazy_urls.pop(widget, None)
-                url_str = lazy_url or widget.url().toString().strip()
-                title_str = widget.title().strip() or url_str
-                parsed = urlparse(url_str)
-                if parsed.scheme in ("http", "https") and parsed.netloc:
-                    self._closed_tabs.append((url_str, title_str))
-                    if len(self._closed_tabs) > 15:
-                        self._closed_tabs.pop(0)
-                self._tab_last_active.pop(widget, None)
-                self._loading_tabs.pop(widget, None)
-                self._reader_tabs.discard(widget)
-                if (
-                    self._devtools_window is not None
-                    and self._devtools_window._inspected_page is widget.page()
-                ):
-                    self._devtools_window.close()
-            widget_id = id(widget)
-            stale_keys = [k for k in self._auto_auth_attempts if k[1] == widget_id]
-            for k in stale_keys:
-                self._auto_auth_attempts.pop(k, None)
-            self.web_stack.removeWidget(widget)
-            widget.deleteLater()
+    def _sync_split_partner_indicator(self) -> None:
+        if not self.web_container.is_split():
+            self.title_bar.set_split_partner(None)
+            return
+        left, right = self.web_container.split_views()
+        partner = right if self._current_view is left else left
+        p_idx = self._index_of_view(partner)
+        self.title_bar.set_split_partner(p_idx if p_idx >= 0 else None)
 
-    def _on_tab_moved(self, from_index: int, to_index: int) -> None:
-        widget = self.web_stack.widget(from_index)
+    def _wake_tab_view(self, view: EmberWebEngineView) -> None:
+        idx = self._index_of_view(view)
+        lazy_url = self._lazy_urls.pop(view, None)
+        if lazy_url:
+            if idx >= 0:
+                self.title_bar.set_tab_sleeping(idx, False)
+            view.setUrl(QUrl(lazy_url))
+        page = view.page()
+        if page is not None and page.lifecycleState() != QWebEnginePage.LifecycleState.Active:
+            page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
+        self._tab_last_active[view] = time.monotonic()
+
+    def _enter_split_view(self, left_index: int, right_index: int, focus_index: int | None = None) -> None:
+        left_view = self._view_at(left_index)
+        right_view = self._view_at(right_index)
+        if left_view is None or right_view is None or left_view is right_view:
+            return
+        self._wake_tab_view(left_view)
+        self._wake_tab_view(right_view)
+        active_idx = right_index if focus_index is None else focus_index
+        active_view = self._view_at(active_idx) or left_view
+        self._current_view = active_view
+        self.web_container.enter_split(left_view, right_view, active_view)
+        if self.title_bar.active_index() != active_idx:
+            self.title_bar.select_tab(active_idx)
+        self._sync_split_partner_indicator()
+        self._sync_toolbar_for_active_view()
+
+    def _exit_split_view(self, target_view: EmberWebEngineView | None = None) -> None:
+        if not self.web_container.is_split():
+            return
+        chosen = target_view if (target_view is not None and target_view in self._tab_views) else self._current_view
+        if chosen is None and self._tab_views:
+            chosen = self._tab_views[0]
+        self.web_container.exit_split(list(self._tab_views), chosen)
+        self._current_view = chosen
+        self.title_bar.set_split_partner(None)
+
+    def _swap_split_panes(self) -> None:
+        if not self.web_container.is_split():
+            return
+        self.web_container.swap_split()
+        self.web_container.set_split_active(self._current_view)
+        self._sync_split_partner_indicator()
+
+    def _focus_split_pane(self, view: EmberWebEngineView) -> None:
+        if not self.web_container.is_split() or view is self._current_view:
+            return
+        left, right = self.web_container.split_views()
+        if view is not left and view is not right:
+            return
+        self._current_view = view
+        self.web_container.set_split_active(view)
+        idx = self._index_of_view(view)
+        if idx >= 0 and self.title_bar.active_index() != idx:
+            self.title_bar.select_tab(idx)
+        self._sync_split_partner_indicator()
+        self._sync_toolbar_for_active_view()
+
+    def _split_with_new_tab(self, left_index: int | None = None) -> None:
+        base_idx = self.title_bar.active_index() if left_index is None else left_index
+        if base_idx < 0:
+            return
+        new_idx = self.title_bar.add_tab("Incognito" if self._incognito else "New tab", activate=False)
+        self._enter_split_view(base_idx, new_idx, focus_index=new_idx)
+
+    def _toggle_split_view(self) -> None:
+        self._set_active_sidebar(None)
+        if self.web_container.is_split():
+            self._exit_split_view(self._current_view)
+            self._sync_toolbar_for_active_view()
+            return
+        cur = self.title_bar.active_index()
+        if cur < 0:
+            return
+        count = len(self._tab_views)
+        if count >= 2:
+            other = cur + 1 if cur + 1 < count else cur - 1
+            self._enter_split_view(cur, other, focus_index=cur)
+        else:
+            self._split_with_new_tab(cur)
+
+    def _on_tab_closed(self, index: int) -> None:
+        widget = self._view_at(index)
         if widget is None:
             return
-        was_current = widget is self.web_stack.currentWidget()
-        self.web_stack.removeWidget(widget)
-        self.web_stack.insertWidget(to_index, widget)
-        if was_current:
-            self.web_stack.setCurrentWidget(widget)
+        if self.web_container.is_split():
+            left, right = self.web_container.split_views()
+            if widget is left or widget is right:
+                survivor = right if widget is left else left
+                self._exit_split_view(survivor if isinstance(survivor, EmberWebEngineView) else None)
+        self._tab_views.pop(index)
+        lazy_url = self._lazy_urls.pop(widget, None)
+        self._newtab_views.discard(widget)
+        url_str = lazy_url or widget.url().toString().strip()
+        title_str = widget.title().strip() or url_str
+        parsed = urlparse(url_str)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            self._closed_tabs.append((url_str, title_str))
+            if len(self._closed_tabs) > 15:
+                self._closed_tabs.pop(0)
+        self._tab_last_active.pop(widget, None)
+        self._loading_tabs.pop(widget, None)
+        self._reader_tabs.discard(widget)
+        if self._current_view is widget:
+            self._current_view = None
+        if (
+            self._devtools_window is not None
+            and self._devtools_window._inspected_page is widget.page()
+        ):
+            self._devtools_window.close()
+        widget_id = id(widget)
+        stale_keys = [k for k in self._auto_auth_attempts if k[1] == widget_id]
+        for k in stale_keys:
+            self._auto_auth_attempts.pop(k, None)
+        if self.web_stack.indexOf(widget) >= 0:
+            self.web_stack.removeWidget(widget)
+        widget.deleteLater()
+        if self.web_container.is_split():
+            self._sync_split_partner_indicator()
+
+    def _on_tab_moved(self, from_index: int, to_index: int) -> None:
+        if not (0 <= from_index < len(self._tab_views)) or not (0 <= to_index < len(self._tab_views)):
+            return
+        widget = self._tab_views.pop(from_index)
+        self._tab_views.insert(to_index, widget)
+        if not self.web_container.is_split():
+            was_current = widget is self.web_stack.currentWidget()
+            if self.web_stack.indexOf(widget) >= 0:
+                self.web_stack.removeWidget(widget)
+            self.web_stack.insertWidget(to_index, widget)
+            if was_current:
+                self.web_stack.setCurrentWidget(widget)
+        else:
+            self._sync_split_partner_indicator()
 
     def _on_active_tab_changed(self, index: int) -> None:
         self._hide_search_suggestions()
@@ -11307,32 +11985,37 @@ class EmberWindow(QMainWindow):
         prev = self.current_webview()
         if prev is not None:
             self._tab_last_active[prev] = now
-        if 0 <= index < self.web_stack.count():
-            self.web_stack.setCurrentIndex(index)
-        current = self.current_webview()
-        if current is not None:
-            self._tab_last_active[current] = now
-            lazy_url = self._lazy_urls.pop(current, None)
-            if lazy_url:
-                self.title_bar.set_tab_sleeping(index, False)
-                current.setUrl(QUrl(lazy_url))
-            page = current.page()
-            if page is not None and page.lifecycleState() != QWebEnginePage.LifecycleState.Active:
-                page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
-            if self._find_bar.isVisible() and self._find_bar.line_edit.text():
-                self._on_find_requested(self._find_bar.line_edit.text(), False)
+
+        target = self._view_at(index)
+        if target is None:
+            return
+
+        if self.web_container.is_split():
+            left, right = self.web_container.split_views()
+            if target is left or target is right:
+                self._current_view = target
+                self.web_container.set_split_active(target)
+                self._sync_split_partner_indicator()
+            else:
+                self._exit_split_view(target)
+        else:
+            self._current_view = target
+            if self.web_stack.indexOf(target) >= 0:
+                self.web_stack.setCurrentWidget(target)
+
+        self._wake_tab_view(target)
+        if self._find_bar.isVisible() and self._find_bar.line_edit.text():
+            self._on_find_requested(self._find_bar.line_edit.text(), False)
         self._sync_toolbar_for_active_view()
 
     def _manage_tab_lifecycles(self) -> None:
         now = time.monotonic()
         current = self.current_webview()
-        for i in range(self.web_stack.count()):
-            view = self.web_stack.widget(i)
-            if not isinstance(view, QWebEngineView):
+        split_left, split_right = self.web_container.split_views()
+        for i, view in enumerate(self._tab_views):
+            if view in self._lazy_urls or view in self._newtab_views:
                 continue
-            if view in self._lazy_urls:
-                continue
-            if view is current:
+            if view is current or view is split_left or view is split_right:
                 self._tab_last_active[view] = now
                 continue
             page = view.page()
@@ -11354,7 +12037,7 @@ class EmberWindow(QMainWindow):
                     page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
 
     def _sync_tab_audio(self, view: QWebEngineView) -> None:
-        idx = self.web_stack.indexOf(view)
+        idx = self._index_of_view(view)
         if idx < 0:
             return
         page = view.page()
@@ -11363,7 +12046,7 @@ class EmberWindow(QMainWindow):
         self.title_bar.set_tab_audio(idx, page.recentlyAudible(), page.isAudioMuted())
 
     def _sync_tab_sleeping(self, view: QWebEngineView) -> None:
-        idx = self.web_stack.indexOf(view)
+        idx = self._index_of_view(view)
         if idx < 0:
             return
         page = view.page()
@@ -11376,7 +12059,7 @@ class EmberWindow(QMainWindow):
         self.title_bar.set_tab_sleeping(idx, is_sleeping)
 
     def _toggle_tab_mute(self, index: int) -> None:
-        widget = self.web_stack.widget(index)
+        widget = self._view_at(index)
         if isinstance(widget, QWebEngineView):
             page = widget.page()
             if page is not None:
@@ -11384,8 +12067,11 @@ class EmberWindow(QMainWindow):
                 self._sync_tab_audio(widget)
 
     def _duplicate_tab(self, index: int) -> None:
-        widget = self.web_stack.widget(index)
+        widget = self._view_at(index)
         if not isinstance(widget, QWebEngineView):
+            return
+        if widget in self._newtab_views:
+            self.title_bar.add_tab("Incognito" if self._incognito else "New tab")
             return
         url_str = self._lazy_urls.get(widget) or widget.url().toString().strip()
         self._skip_next_tab_home = True
@@ -11398,8 +12084,14 @@ class EmberWindow(QMainWindow):
             new_view.setUrl(QUrl(url_str))
 
     def _unload_tab(self, index: int) -> None:
-        widget = self.web_stack.widget(index)
-        if not isinstance(widget, QWebEngineView) or widget is self.current_webview():
+        widget = self._view_at(index)
+        split_left, split_right = self.web_container.split_views()
+        if (
+            not isinstance(widget, QWebEngineView)
+            or widget is self.current_webview()
+            or widget is split_left
+            or widget is split_right
+        ):
             return
         page = widget.page()
         if page is None:
@@ -11434,7 +12126,7 @@ class EmberWindow(QMainWindow):
             view.setUrl(QUrl(url_str))
 
     def _on_tab_context_menu(self, index: int, global_pos: QPoint) -> None:
-        widget = self.web_stack.widget(index)
+        widget = self._view_at(index)
         if not isinstance(widget, QWebEngineView):
             return
         menu = QMenu(self)
@@ -11442,6 +12134,23 @@ class EmberWindow(QMainWindow):
         is_pinned = self.title_bar.is_tab_pinned(index)
         page = widget.page()
         is_muted = bool(page is not None and page.isAudioMuted())
+        split_left, split_right = self.web_container.split_views()
+        active_idx = self.title_bar.active_index()
+
+        if self.web_container.is_split():
+            swap_act = menu.addAction("Swap split panes")
+            swap_act.triggered.connect(lambda _c=False: self._swap_split_panes())
+            exit_split_act = menu.addAction("Exit split view\tCtrl+Shift+L")
+            exit_split_act.triggered.connect(lambda _c=False: self._toggle_split_view())
+            menu.addSeparator()
+        elif index != active_idx and active_idx >= 0:
+            split_act = menu.addAction("Open in split view")
+            split_act.triggered.connect(lambda _c=False: self._enter_split_view(active_idx, index, focus_index=index))
+            menu.addSeparator()
+        else:
+            split_new_act = menu.addAction("Split with new tab\tCtrl+Shift+L")
+            split_new_act.triggered.connect(lambda _c=False: self._split_with_new_tab(index))
+            menu.addSeparator()
 
         pin_act = menu.addAction("Unpin tab" if is_pinned else "Pin tab")
         pin_act.triggered.connect(lambda _c=False: self.title_bar.set_tab_pinned(index, not is_pinned))
@@ -11453,7 +12162,13 @@ class EmberWindow(QMainWindow):
         mute_act.triggered.connect(lambda _c=False: self._toggle_tab_mute(index))
 
         unload_act = menu.addAction("Unload tab (free RAM)")
-        unload_act.setEnabled(widget is not self.current_webview() and widget not in self._lazy_urls)
+        unload_act.setEnabled(
+            widget is not self.current_webview()
+            and widget is not split_left
+            and widget is not split_right
+            and widget not in self._lazy_urls
+            and widget not in self._newtab_views
+        )
         unload_act.triggered.connect(lambda _c=False: self._unload_tab(index))
 
         menu.addSeparator()
@@ -11586,6 +12301,8 @@ class EmberWindow(QMainWindow):
                 }
                 self._video_fullscreen_active = True
                 self._escape_fullscreen_shortcut.setEnabled(True)
+                if self.web_container.is_split():
+                    self._exit_split_view(view)
                 self._hide_search_suggestions()
                 self._site_info_popover.hide()
                 self._link_preview.hide_preview()
@@ -11746,10 +12463,13 @@ class EmberWindow(QMainWindow):
 
     def _on_view_url_changed(self, view: QWebEngineView, url: QUrl) -> None:
         url_str = url.toString().strip()
+        is_newtab = url_str.rstrip("/") == NEWTAB_URL
+        if not is_newtab:
+            self._newtab_views.discard(view)
         host = url.host().lower()
-        if host:
+        if host and not is_newtab:
             self._blocked_by_host[host] = {}
-        if url_str and not self._incognito:
+        if url_str and not is_newtab and not self._incognito:
             self.history_store.record(url_str, view.title(), view.icon())
             QTimer.singleShot(
                 400,
@@ -11758,28 +12478,29 @@ class EmberWindow(QMainWindow):
         if view is self.current_webview():
             line_edit = self.top_bar.search_bar.line_edit
             if not line_edit.hasFocus():
-                line_edit.setText(url_str)
-            self.top_bar.search_bar.set_site_security(url.scheme())
+                line_edit.setText("" if is_newtab else url_str)
+            self.top_bar.search_bar.set_site_security("" if is_newtab else url.scheme())
             self._sync_nav_buttons(view)
             self._sync_favourite_star()
             if self.privacy_sidebar.isVisible():
                 self._sync_privacy_ui()
-        self._apply_saved_zoom_for_view(view)
+        if not is_newtab:
+            self._apply_saved_zoom_for_view(view)
 
     def _on_view_title_changed(self, view: QWebEngineView, title: str) -> None:
-        index = self.web_stack.indexOf(view)
+        index = self._index_of_view(view)
         if index >= 0:
             self.title_bar.set_tab_title(index, title)
         url_str = view.url().toString().strip()
-        if url_str and not self._incognito:
+        if url_str and url_str.rstrip("/") != NEWTAB_URL and not self._incognito:
             self.history_store.update_title(url_str, title)
 
     def _on_view_icon_changed(self, view: QWebEngineView, icon: QIcon) -> None:
-        index = self.web_stack.indexOf(view)
+        index = self._index_of_view(view)
         if index >= 0:
             self.title_bar.set_tab_icon(index, icon)
         url = view.url().toString().strip()
-        if url:
+        if url and url.rstrip("/") != NEWTAB_URL:
             if not self._incognito:
                 self.history_store.update_icon(url, icon)
             self.passwords_store.update_icon(url, icon)
@@ -11814,9 +12535,10 @@ class EmberWindow(QMainWindow):
 
         url = view.url()
         url_str = self._lazy_urls.get(view) or url.toString()
+        is_newtab = view in self._newtab_views or url_str.rstrip("/") == NEWTAB_URL
         if not line_edit.hasFocus():
-            line_edit.setText(url_str)
-        self.top_bar.search_bar.set_site_security(QUrl(url_str).scheme())
+            line_edit.setText("" if is_newtab else url_str)
+        self.top_bar.search_bar.set_site_security("" if is_newtab else QUrl(url_str).scheme())
         self.top_bar.search_bar.set_reader_mode(view in self._reader_tabs)
         progress = self._loading_tabs.get(view, 0)
         self.web_container.set_load_progress(progress)
@@ -12068,11 +12790,7 @@ class EmberWindow(QMainWindow):
     def _on_download_requested(self, download: QWebEngineDownloadRequest) -> None:
         page = download.page()
         if page is not None:
-            owns_page = any(
-                isinstance(self.web_stack.widget(i), QWebEngineView)
-                and self.web_stack.widget(i).page() is page
-                for i in range(self.web_stack.count())
-            )
+            owns_page = any(v.page() is page for v in self._tab_views)
             if not owns_page:
                 return
         self.downloads_store.add_download(download)
@@ -12081,6 +12799,13 @@ class EmberWindow(QMainWindow):
     def _open_downloaded_file(self, file_path: str) -> None:
         if file_path and Path(file_path).exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(file_path))
+
+    def _show_downloaded_in_folder(self, file_path: str) -> None:
+        target = Path(file_path).parent if file_path else DOWNLOADS_DIR
+        if not target.is_dir():
+            target = DOWNLOADS_DIR
+        if target.is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
     def _open_url_in_current_tab(self, url: str) -> None:
         view = self.current_webview()
@@ -12125,7 +12850,7 @@ class EmberWindow(QMainWindow):
     def _navigate_home(self) -> None:
         view = self.current_webview()
         if view is not None:
-            view.setUrl(QUrl(self._search_engine_store.current_engine().home_url))
+            self._load_newtab_page(view)
 
     def _navigate_from_search(self) -> None:
         self._hide_search_suggestions()
@@ -12135,7 +12860,11 @@ class EmberWindow(QMainWindow):
         line_edit = self.top_bar.search_bar.line_edit
         url = resolve_url(line_edit.text(), self._search_engine_store.current_engine())
         line_edit.clearFocus()
-        view.setUrl(url)
+        if url.toString() == NEWTAB_URL:
+            self._load_newtab_page(view)
+        else:
+            self._newtab_views.discard(view)
+            view.setUrl(url)
         view.setFocus()
 
     def _hide_search_suggestions(self) -> None:
@@ -12147,6 +12876,11 @@ class EmberWindow(QMainWindow):
         stripped = text.strip()
         if not stripped:
             self._hide_search_suggestions()
+            return
+
+        if stripped.startswith("!"):
+            self._suggestion_provider.cancel()
+            self._refresh_search_suggestions(stripped, [])
             return
 
         engine_key = self._search_engine_store.current_engine().key
@@ -12240,7 +12974,55 @@ class EmberWindow(QMainWindow):
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return [item[2] for item in scored[:limit]]
 
+    @staticmethod
+    def _build_bang_suggestions(query: str) -> list[SearchSuggestion]:
+        stripped = query.strip()
+        if not stripped.startswith("!"):
+            return []
+        matched = match_search_bang(stripped)
+        if matched is not None:
+            bang, bang_query = matched
+            label = (
+                f"Search {bang.name} for \"{bang_query}\""
+                if bang_query
+                else f"Open {bang.name}"
+            )
+            return [
+                SearchSuggestion(
+                    kind="bang",
+                    text=label,
+                    url=bang.build_url(bang_query),
+                    subtitle=f"!{bang.keyword}",
+                    icon_data=f"!{bang.keyword}",
+                )
+            ]
+
+        prefix = stripped[1:].lower()
+        results: list[SearchSuggestion] = []
+        for bang in SEARCH_BANGS:
+            if not prefix or bang.keyword.startswith(prefix) or prefix in bang.name.lower():
+                results.append(
+                    SearchSuggestion(
+                        kind="bang",
+                        text=bang.name,
+                        url="",
+                        subtitle=f"!{bang.keyword} <query>",
+                        icon_data=f"!{bang.keyword}",
+                    )
+                )
+                if len(results) >= 6:
+                    break
+        return results
+
     def _refresh_search_suggestions(self, query: str, remote_queries: list[str]) -> None:
+        if query.startswith("!"):
+            bangs = self._build_bang_suggestions(query)
+            if not bangs:
+                self._search_suggestions.clear_and_hide()
+                return
+            self._search_suggestions.set_suggestions(self.top_bar.search_bar, query, bangs)
+            return
+
         local = self._build_local_suggestions(query, limit=3)
         combined: list[SearchSuggestion] = list(local)
         seen_search: set[str] = set()
@@ -12261,6 +13043,10 @@ class EmberWindow(QMainWindow):
     def _preview_suggestion_in_bar(self, item: SearchSuggestion | None) -> None:
         line_edit = self.top_bar.search_bar.line_edit
         if item is None:
+            text = self._typed_search_query
+        elif item.kind == "bang" and not item.url and item.icon_data:
+            text = f"{item.icon_data} "
+        elif item.kind == "bang" and item.url:
             text = self._typed_search_query
         elif item.kind != "search" and item.url:
             text = item.url
@@ -12317,6 +13103,9 @@ class EmberWindow(QMainWindow):
         return False
 
     def _on_suggestion_activated(self, item: SearchSuggestion) -> None:
+        if item.kind == "bang" and not item.url and item.icon_data:
+            self._on_suggestion_filled(f"{item.icon_data} ")
+            return
         self._hide_search_suggestions()
         view = self.current_webview()
         if view is None:
@@ -12330,6 +13119,7 @@ class EmberWindow(QMainWindow):
             target_url = QUrl(engine.build_search_url(item.text))
             line_edit.setText(item.text)
         line_edit.clearFocus()
+        self._newtab_views.discard(view)
         view.setUrl(target_url)
         view.setFocus()
 
@@ -12390,12 +13180,10 @@ class EmberWindow(QMainWindow):
         if menu_qss != self._last_menu_qss:
             self._last_menu_qss = menu_qss
             self.setStyleSheet(menu_qss)
-        for i in range(self.web_stack.count()):
-            widget = self.web_stack.widget(i)
-            if isinstance(widget, EmberWebEngineView):
-                widget.set_theme(self._theme)
-            if isinstance(widget, QWebEngineView):
-                widget.page().setBackgroundColor(self._theme.background)
+        for widget in self._tab_views:
+            widget.set_theme(self._theme)
+            widget.page().setBackgroundColor(self._theme.background)
+        self._refresh_open_newtabs()
 
     def _resize_edges_at(self, pos: QPoint) -> Qt.Edge | None:
         m = self.RESIZE_MARGIN
@@ -12455,6 +13243,14 @@ class EmberWindow(QMainWindow):
             return False
 
         if event_type == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+            if self.web_container.is_split():
+                left_v, right_v = self.web_container.split_views()
+                for pane_v in (left_v, right_v):
+                    if isinstance(pane_v, EmberWebEngineView) and (
+                        watched is pane_v or pane_v.isAncestorOf(watched)
+                    ):
+                        self._focus_split_pane(pane_v)
+                        break
             if (
                 self._site_info_popover.isVisible()
                 and watched is not self._site_info_popover
@@ -12549,30 +13345,35 @@ class EmberWindow(QMainWindow):
             self._devtools_window = None
         if not self._incognito:
             session_tabs: list[dict[str, object]] = []
-            for i in range(self.web_stack.count()):
-                widget = self.web_stack.widget(i)
-                if isinstance(widget, QWebEngineView):
-                    url_str = self._lazy_urls.get(widget) or widget.url().toString().strip()
-                    title_str = self.title_bar.tab_title(i) or widget.title().strip() or url_str
-                    session_tabs.append(
-                        {
-                            "url": url_str,
-                            "title": title_str,
-                            "pinned": self.title_bar.is_tab_pinned(i),
-                        }
-                    )
+            for i, widget in enumerate(self._tab_views):
+                if widget in self._newtab_views:
+                    continue
+                url_str = self._lazy_urls.get(widget) or widget.url().toString().strip()
+                title_str = self.title_bar.tab_title(i) or widget.title().strip() or url_str
+                session_tabs.append(
+                    {
+                        "url": url_str,
+                        "title": title_str,
+                        "pinned": self.title_bar.is_tab_pinned(i),
+                    }
+                )
             SessionStore.save(session_tabs, self.title_bar.active_index())
+        if self.web_container.is_split():
+            self._exit_split_view()
         self._lifecycle_timer.stop()
         self._tab_last_active.clear()
         self._lazy_urls.clear()
         self._loading_tabs.clear()
         self._reader_tabs.clear()
+        self._newtab_views.clear()
         self.history_store.flush()
         self._tracker_blocker.flush()
-        while self.web_stack.count():
-            widget = self.web_stack.widget(0)
-            self.web_stack.removeWidget(widget)
+        for widget in list(self._tab_views):
+            if self.web_stack.indexOf(widget) >= 0:
+                self.web_stack.removeWidget(widget)
             widget.deleteLater()
+        self._tab_views.clear()
+        self._current_view = None
         if self in _OPEN_WINDOWS:
             _OPEN_WINDOWS.remove(self)
         super().closeEvent(event)
