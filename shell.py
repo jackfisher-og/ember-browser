@@ -318,6 +318,118 @@ def _install_auth_detector(profile: QWebEngineProfile | None) -> None:
     scripts.insert(script)
 
 
+SCROLLBAR_SCRIPT_NAME = "ember_scrollbar_theme"
+
+
+def _scrollbar_theme_colors(theme: ThemeColors) -> tuple[str, str, str]:
+    handle = theme.tab_separator.name()
+    hover = theme.muted_foreground.name()
+    is_dark = theme.background.lightness() < 128
+    active = (
+        theme.muted_foreground.lighter(118).name()
+        if is_dark
+        else theme.muted_foreground.darker(118).name()
+    )
+    return handle, hover, active
+
+
+def _build_scrollbar_theme_css(theme: ThemeColors) -> str:
+    handle, hover, active = _scrollbar_theme_colors(theme)
+    return (
+        ":root, html, body {\n"
+        "  scrollbar-width: auto !important;\n"
+        "  scrollbar-color: auto !important;\n"
+        "}\n"
+        "* {\n"
+        "  scrollbar-color: auto !important;\n"
+        "}\n"
+        "::-webkit-scrollbar {\n"
+        "  width: 10px !important;\n"
+        "  height: 10px !important;\n"
+        "  background: transparent !important;\n"
+        "}\n"
+        "::-webkit-scrollbar-track,\n"
+        "::-webkit-scrollbar-track-piece,\n"
+        "::-webkit-scrollbar-corner {\n"
+        "  background: transparent !important;\n"
+        "  border: none !important;\n"
+        "  box-shadow: none !important;\n"
+        "}\n"
+        "::-webkit-scrollbar-button {\n"
+        "  display: none !important;\n"
+        "  width: 0 !important;\n"
+        "  height: 0 !important;\n"
+        "}\n"
+        "::-webkit-scrollbar-thumb {\n"
+        f"  background-color: {handle} !important;\n"
+        "  border: 2px solid transparent !important;\n"
+        "  background-clip: content-box !important;\n"
+        "  border-radius: 999px !important;\n"
+        "  min-height: 24px !important;\n"
+        "  min-width: 24px !important;\n"
+        "}\n"
+        "::-webkit-scrollbar-thumb:hover {\n"
+        f"  background-color: {hover} !important;\n"
+        "}\n"
+        "::-webkit-scrollbar-thumb:active {\n"
+        f"  background-color: {active} !important;\n"
+        "}\n"
+    )
+
+
+def _build_scrollbar_theme_js(theme: ThemeColors) -> str:
+    css_js = json.dumps(_build_scrollbar_theme_css(theme))
+    return (
+        "(function() {\n"
+        f"  const css = {css_js};\n"
+        "  try {\n"
+        '    if (typeof CSSStyleSheet !== "undefined" && "adoptedStyleSheets" in document) {\n'
+        "      let sheet = window.__emberScrollbarSheet;\n"
+        "      if (!sheet) {\n"
+        "        sheet = new CSSStyleSheet();\n"
+        "        window.__emberScrollbarSheet = sheet;\n"
+        "      }\n"
+        "      sheet.replaceSync(css);\n"
+        "      if (!document.adoptedStyleSheets.includes(sheet)) {\n"
+        "        document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];\n"
+        "      }\n"
+        "      return;\n"
+        "    }\n"
+        "  } catch (e) {}\n"
+        "  try {\n"
+        '    let el = document.getElementById("__ember_scrollbar_style");\n'
+        "    if (!el) {\n"
+        '      el = document.createElement("style");\n'
+        '      el.id = "__ember_scrollbar_style";\n'
+        "      (document.head || document.documentElement).appendChild(el);\n"
+        "    }\n"
+        "    if (el.textContent !== css) el.textContent = css;\n"
+        "  } catch (e) {}\n"
+        "})();\n"
+    )
+
+
+def _install_scrollbar_theme(profile: QWebEngineProfile | None, theme: ThemeColors) -> None:
+    if profile is None:
+        return
+    scripts = profile.scripts()
+    if scripts is None:
+        return
+    source = _build_scrollbar_theme_js(theme)
+    existing = list(scripts.find(SCROLLBAR_SCRIPT_NAME))
+    if len(existing) == 1 and existing[0].sourceCode() == source:
+        return
+    for old in existing:
+        scripts.remove(old)
+    script = QWebEngineScript()
+    script.setName(SCROLLBAR_SCRIPT_NAME)
+    script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
+    script.setWorldId(QWebEngineScript.ScriptWorldId.ApplicationWorld)
+    script.setRunsOnSubFrames(True)
+    script.setSourceCode(source)
+    scripts.insert(script)
+
+
 TRACKER_DOMAIN_CATEGORIES: dict[str, str] = {
     # Advertising
     "doubleclick.net": "Advertising",
@@ -4965,16 +5077,24 @@ class SearchSuggestionsPopup(QWidget):
             self.update()
         super().leaveEvent(event)
 
+    def contains_card_point(self, pos: QPointF) -> bool:
+        return self._card_rect().contains(pos)
+
+    def handle_left_press(self, pos: QPointF) -> bool:
+        idx, over_fill = self._hit_test(pos)
+        if 0 <= idx < len(self._items):
+            item = self._items[idx]
+            if over_fill:
+                self.suggestion_filled.emit(item.text)
+            else:
+                self.suggestion_activated.emit(item)
+            return True
+        return self.contains_card_point(pos)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            idx, over_fill = self._hit_test(event.position())
-            if 0 <= idx < len(self._items):
-                item = self._items[idx]
+            if self.handle_left_press(event.position()):
                 event.accept()
-                if over_fill:
-                    self.suggestion_filled.emit(item.text)
-                else:
-                    self.suggestion_activated.emit(item)
                 return
         super().mousePressEvent(event)
 
@@ -5787,6 +5907,16 @@ class SearchBar(QWidget):
         if self._pending_select_all and self._focused and self.line_edit.hasFocus():
             self._pending_select_all = False
             self.line_edit.selectAll()
+
+    def set_query_text(self, text: str) -> None:
+        self._pending_select_all = False
+        self._select_all_on_release = False
+        self.line_edit.setText(text)
+        self.line_edit.setCursorPosition(len(text))
+        if not self.line_edit.hasFocus():
+            self.line_edit.setFocus()
+            self._pending_select_all = False
+            self._select_all_on_release = False
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -11512,7 +11642,7 @@ class EmberWindow(QMainWindow):
         self.top_bar.search_bar.site_info_requested.connect(self._toggle_site_info_popover)
         self.top_bar.search_bar.reader_mode_toggled.connect(self._toggle_reader_mode)
         self.top_bar.search_bar.query_edited.connect(self._on_search_query_edited)
-        self.top_bar.search_bar.focus_lost.connect(self._hide_search_suggestions)
+        self.top_bar.search_bar.focus_lost.connect(self._on_search_bar_focus_lost)
         self._suggestion_provider.suggestions_ready.connect(self._on_remote_suggestions_ready)
         self._search_suggestions.suggestion_activated.connect(self._on_suggestion_activated)
         self._search_suggestions.suggestion_filled.connect(self._on_suggestion_filled)
@@ -11851,6 +11981,8 @@ class EmberWindow(QMainWindow):
         page = view.page()
         if page is not None and page.lifecycleState() != QWebEnginePage.LifecycleState.Active:
             page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
+        if not lazy_url:
+            self._apply_scrollbar_theme_to_view(view)
         self._tab_last_active[view] = time.monotonic()
 
     def _enter_split_view(self, left_index: int, right_index: int, focus_index: int | None = None) -> None:
@@ -12516,6 +12648,7 @@ class EmberWindow(QMainWindow):
             self._sync_nav_buttons(view)
             self.top_bar.search_bar.set_site_security(view.url().scheme())
         if ok:
+            self._apply_scrollbar_theme_to_view(view, force=True)
             self._apply_saved_zoom_for_view(view)
             self._try_auto_authenticate(view, view.url())
 
@@ -13123,11 +13256,15 @@ class EmberWindow(QMainWindow):
         view.setUrl(target_url)
         view.setFocus()
 
+    def _on_search_bar_focus_lost(self) -> None:
+        QTimer.singleShot(0, self._hide_suggestions_if_unfocused)
+
+    def _hide_suggestions_if_unfocused(self) -> None:
+        if not self.top_bar.search_bar.line_edit.hasFocus():
+            self._hide_search_suggestions()
+
     def _on_suggestion_filled(self, text: str) -> None:
-        line_edit = self.top_bar.search_bar.line_edit
-        line_edit.setText(text)
-        line_edit.setCursorPosition(len(text))
-        line_edit.setFocus()
+        self.top_bar.search_bar.set_query_text(text)
         self._on_search_query_edited(text)
 
     def _toggle_maximize(self) -> None:
@@ -13151,6 +13288,21 @@ class EmberWindow(QMainWindow):
             self._update_appearance()
         finally:
             self._applying_theme = False
+
+    def _apply_scrollbar_theme_to_view(self, view: QWebEngineView, force: bool = False) -> None:
+        if view in self._lazy_urls:
+            return
+        page = view.page()
+        if page is None or page.lifecycleState() != QWebEnginePage.LifecycleState.Active:
+            return
+        sig = _scrollbar_theme_colors(self._theme)
+        if not force and getattr(view, "_scrollbar_theme_sig", None) == sig:
+            return
+        view._scrollbar_theme_sig = sig
+        page.runJavaScript(
+            _build_scrollbar_theme_js(self._theme),
+            QWebEngineScript.ScriptWorldId.ApplicationWorld,
+        )
 
     def _update_appearance(self) -> None:
         maximized_or_full = self.isMaximized() or self.isFullScreen()
@@ -13180,9 +13332,11 @@ class EmberWindow(QMainWindow):
         if menu_qss != self._last_menu_qss:
             self._last_menu_qss = menu_qss
             self.setStyleSheet(menu_qss)
+        _install_scrollbar_theme(self._profile, self._theme)
         for widget in self._tab_views:
             widget.set_theme(self._theme)
             widget.page().setBackgroundColor(self._theme.background)
+            self._apply_scrollbar_theme_to_view(widget)
         self._refresh_open_newtabs()
 
     def _resize_edges_at(self, pos: QPoint) -> Qt.Edge | None:
@@ -13259,11 +13413,28 @@ class EmberWindow(QMainWindow):
             ):
                 self._site_info_popover.hide()
             search_bar = self.top_bar.search_bar
+            in_suggestions = (
+                watched is self._search_suggestions
+                or self._search_suggestions.isAncestorOf(watched)
+            )
+            if in_suggestions and self._search_suggestions.isVisible():
+                pos = (
+                    event.position()
+                    if watched is self._search_suggestions
+                    else QPointF(watched.mapTo(self._search_suggestions, event.position().toPoint()))
+                )
+                if event.button() == Qt.MouseButton.LeftButton:
+                    if self._search_suggestions.handle_left_press(pos):
+                        event.accept()
+                        return True
+                elif self._search_suggestions.contains_card_point(pos):
+                    event.accept()
+                    return True
+                self._hide_search_suggestions()
             in_search_ui = (
                 watched is search_bar
                 or search_bar.isAncestorOf(watched)
-                or watched is self._search_suggestions
-                or self._search_suggestions.isAncestorOf(watched)
+                or in_suggestions
             )
             if not in_search_ui:
                 if self._search_suggestions.isVisible():
