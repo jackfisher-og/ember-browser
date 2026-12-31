@@ -602,20 +602,32 @@ class TrackerBlocker(QWebEngineUrlRequestInterceptor):
         if scheme not in ("http", "https"):
             return
 
-        # Always advertise Global Privacy Control and Do Not Track when protection is on
-        info.setHttpHeader(b"Sec-GPC", b"1")
-        info.setHttpHeader(b"DNT", b"1")
-
         res_type = info.resourceType()
-        if res_type == QWebEngineUrlRequestInfo.ResourceType.ResourceTypeMainFrame:
-            return
-
         fp_url = info.firstPartyUrl()
         fp_host = fp_url.host().lower()
-        if fp_host and fp_host.removeprefix("www.") in allowlist:
+        req_host = req_url.host().lower()
+
+        check_host = (fp_host or req_host).removeprefix("www.")
+        if check_host and check_host in allowlist:
             return
 
-        req_host = req_url.host().lower()
+        # Only advertise GPC/DNT on document navigations so we never break strict CORS/API requests
+        if res_type in (
+            QWebEngineUrlRequestInfo.ResourceType.ResourceTypeMainFrame,
+            QWebEngineUrlRequestInfo.ResourceType.ResourceTypeSubFrame,
+        ):
+            info.setHttpHeader(b"Sec-GPC", b"1")
+            info.setHttpHeader(b"DNT", b"1")
+
+        if res_type in (
+            QWebEngineUrlRequestInfo.ResourceType.ResourceTypeMainFrame,
+            QWebEngineUrlRequestInfo.ResourceType.ResourceTypeWebSocket,
+        ):
+            return
+
+        if bytes(info.requestMethod()).upper() == b"OPTIONS":
+            return
+
         if not req_host:
             return
 
@@ -681,7 +693,6 @@ _DEFAULT_CHROMIUM_FLAGS = (
     "--enable-gpu-rasterization",
     "--enable-zero-copy",
     "--enable-features=VaapiVideoDecodeLinuxGL,VaapiVideoDecoder",
-    "--js-flags=--optimize-for-size",
 )
 
 
@@ -701,7 +712,12 @@ def _configure_profile_settings(profile: QWebEngineProfile) -> None:
     profile.setSpellCheckEnabled(False)
     settings = profile.settings()
     if settings is not None:
+        settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
         settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows, True)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanAccessClipboard, True)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalStorageEnabled, True)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.DnsPrefetchEnabled, True)
         settings.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, True)
 
 
@@ -1976,7 +1992,6 @@ class PasswordsStore(QObject):
 DEFAULT_SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("YouTube", "https://www.youtube.com"),
     ("Spotify", "https://open.spotify.com"),
-    ("Discord", "https://discord.com/app"),
 )
 
 
