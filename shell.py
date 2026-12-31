@@ -4470,6 +4470,8 @@ class SearchBar(QWidget):
 
 
 class TopBar(QWidget):
+    TOP_CORNER_RADIUS = 10.0
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._theme = LIGHT_THEME
@@ -4543,9 +4545,39 @@ class TopBar(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        w = float(self.width())
+        h = float(self.height())
+        r = min(self.TOP_CORNER_RADIUS, max(0.0, (w - 1.0) / 2.0), h)
+
+        tl_rect = QRectF(0.5, -0.5, 2.0 * r, 2.0 * r)
+        tr_rect = QRectF(w - 0.5 - 2.0 * r, -0.5, 2.0 * r, 2.0 * r)
+
+        fill = QPainterPath()
+        fill.moveTo(0.0, h)
+        fill.lineTo(0.0, r - 0.5)
+        fill.lineTo(0.5, r - 0.5)
+        fill.arcTo(tl_rect, 180.0, -90.0)
+        fill.lineTo(w - 0.5 - r, -0.5)
+        fill.arcTo(tr_rect, 90.0, -90.0)
+        fill.lineTo(w, r - 0.5)
+        fill.lineTo(w, h)
+        fill.closeSubpath()
+
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(self._theme.toolbar_bg)
-        painter.drawRect(self.rect())
+        painter.drawPath(fill)
+
+        corners = QPainterPath()
+        corners.moveTo(0.5, r - 0.5)
+        corners.arcTo(tl_rect, 180.0, -90.0)
+        corners.moveTo(w - 0.5 - r, -0.5)
+        corners.arcTo(tr_rect, 90.0, -90.0)
+
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(corners)
 
 
 class WindowSurface(QWidget):
@@ -4588,7 +4620,8 @@ class TitleBar(QWidget):
     TAB_TOP = 8.0
     TAB_TOP_RADIUS = 10.0
     TAB_BOTTOM_RADIUS = 10.0
-    TAB_START_X = 14.0
+    TOOLBAR_CORNER_RADIUS = TopBar.TOP_CORNER_RADIUS
+    TAB_START_X = 21.0
     MAX_TAB_WIDTH = 220.0
     MIN_TAB_WIDTH = 72.0
     NEW_TAB_BUTTON_SIZE = 28.0
@@ -4754,9 +4787,18 @@ class TitleBar(QWidget):
         fill.lineTo(x2 + r_bot, h)
         fill.closeSubpath()
 
-        # Continuous divider + active tab outline matching the exact bottom fillets
+        # Continuous divider + active tab outline matching the exact bottom fillets and top-bar outer corners
+        r_edge_l = min(self.TOOLBAR_CORNER_RADIUS, max(0.0, (x1 - r_bot) - 0.5))
+        r_edge_r = min(self.TOOLBAR_CORNER_RADIUS, max(0.0, (w - 0.5) - (x2 + r_bot)))
+        tl_outer = QRectF(0.5, y_div, 2.0 * r_edge_l, 2.0 * r_edge_l)
+        tr_outer = QRectF(w - 0.5 - 2.0 * r_edge_r, y_div, 2.0 * r_edge_r, 2.0 * r_edge_r)
+
         divider = QPainterPath()
-        divider.moveTo(0.0, y_div)
+        if r_edge_l > 0.0:
+            divider.moveTo(0.5, y_div + r_edge_l)
+            divider.arcTo(tl_outer, 180.0, -90.0)
+        else:
+            divider.moveTo(0.0, y_div)
         divider.lineTo(x1 - r_bot, y_div)
         divider.arcTo(bl_rect, 270.0, 90.0)
         divider.lineTo(x1, y_top + r_top)
@@ -4765,7 +4807,11 @@ class TitleBar(QWidget):
         divider.arcTo(tr_rect, 90.0, -90.0)
         divider.lineTo(x2, y_div - r_bot)
         divider.arcTo(br_rect, 180.0, 90.0)
-        divider.lineTo(w, y_div)
+        if r_edge_r > 0.0:
+            divider.lineTo(w - 0.5 - r_edge_r, y_div)
+            divider.arcTo(tr_outer, 90.0, -90.0)
+        else:
+            divider.lineTo(w, y_div)
 
         return fill, divider
 
@@ -4886,8 +4932,18 @@ class TitleBar(QWidget):
             self._draw_tab_content(painter, self._active_index, active_rect)
         else:
             y_div = self.height() - 0.5
+            w = float(self.width())
+            r_edge = min(self.TOOLBAR_CORNER_RADIUS, max(0.0, (w - 1.0) / 2.0))
+            tl_outer = QRectF(0.5, y_div, 2.0 * r_edge, 2.0 * r_edge)
+            tr_outer = QRectF(w - 0.5 - 2.0 * r_edge, y_div, 2.0 * r_edge, 2.0 * r_edge)
+            fallback_div = QPainterPath()
+            fallback_div.moveTo(0.5, y_div + r_edge)
+            fallback_div.arcTo(tl_outer, 180.0, -90.0)
+            fallback_div.lineTo(w - 0.5 - r_edge, y_div)
+            fallback_div.arcTo(tr_outer, 90.0, -90.0)
             painter.setPen(QPen(self._theme.tab_divider, 1.0))
-            painter.drawLine(QPointF(0.0, y_div), QPointF(float(self.width()), y_div))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(fallback_div)
 
         # Draw '+' new tab button
         new_bg: QColor | None = None
