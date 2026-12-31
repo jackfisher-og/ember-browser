@@ -53,7 +53,7 @@ from PyQt6.QtGui import (
     QRegion,
     QShortcut,
 )
-from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkCookie, QNetworkReply, QNetworkRequest
 from PyQt6.QtWidgets import (
     QAbstractButton,
     QApplication,
@@ -74,8 +74,11 @@ from PyQt6.QtWidgets import (
 try:
     from PyQt6.QtWebEngineCore import (
         QWebEngineDownloadRequest,
+        QWebEngineFindTextResult,
+        QWebEngineFullScreenRequest,
         QWebEngineNewWindowRequest,
         QWebEnginePage,
+        QWebEnginePermission,
         QWebEngineProfile,
         QWebEngineScript,
         QWebEngineSettings,
@@ -117,6 +120,8 @@ PRIVACY_PATH = DATA_DIR / "privacy.json"
 THEME_PATH = DATA_DIR / "theme.json"
 SHORTCUTS_PATH = DATA_DIR / "shortcuts.json"
 SEARCH_ENGINE_PATH = DATA_DIR / "search_engine.json"
+ZOOM_PATH = DATA_DIR / "zoom.json"
+SESSION_PATH = DATA_DIR / "session.json"
 HISTORY_RETENTION_SECONDS = 7 * 24 * 60 * 60
 DOWNLOADS_DIR = Path.home() / "Downloads"
 AUTH_MSG_PREFIX = "__EMBER_AUTH__:"
@@ -2645,6 +2650,258 @@ def _get_search_engine_store() -> SearchEngineStore:
     return _SHARED_SEARCH_ENGINE_STORE
 
 
+class ZoomStore(QObject):
+    def __init__(self, path: Path = ZOOM_PATH, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._path = path
+        self._factors: dict[str, float] = {}
+        self._load()
+
+    @staticmethod
+    def _clean_host(host: str) -> str:
+        return host.strip().lower().removeprefix("www.")
+
+    def factor_for(self, host: str) -> float:
+        key = self._clean_host(host)
+        if not key:
+            return 1.0
+        return self._factors.get(key, 1.0)
+
+    def set_factor(self, host: str, factor: float) -> None:
+        key = self._clean_host(host)
+        if not key:
+            return
+        clamped = max(0.25, min(3.0, round(factor, 2)))
+        if abs(clamped - 1.0) < 0.005:
+            if key in self._factors:
+                self._factors.pop(key, None)
+                self._save()
+            return
+        if self._factors.get(key) != clamped:
+            self._factors[key] = clamped
+            self._save()
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        for k, v in raw.items():
+            host = self._clean_host(str(k))
+            try:
+                val = max(0.25, min(3.0, round(float(v), 2)))
+            except (TypeError, ValueError):
+                continue
+            if host and abs(val - 1.0) >= 0.005:
+                self._factors[host] = val
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._path.write_text(
+                json.dumps(self._factors, separators=(",", ":")),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+
+_SHARED_ZOOM_STORE: ZoomStore | None = None
+
+
+def _get_zoom_store() -> ZoomStore:
+    global _SHARED_ZOOM_STORE
+    if _SHARED_ZOOM_STORE is None:
+        _SHARED_ZOOM_STORE = ZoomStore(parent=QApplication.instance())
+    return _SHARED_ZOOM_STORE
+
+
+class SessionStore:
+    MAX_TABS = 30
+
+    @classmethod
+    def load(cls, path: Path = SESSION_PATH) -> tuple[list[dict[str, object]], int]:
+        if not path.exists():
+            return [], 0
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return [], 0
+        if not isinstance(raw, dict):
+            return [], 0
+        tabs_raw = raw.get("tabs", [])
+        if not isinstance(tabs_raw, list):
+            return [], 0
+        tabs: list[dict[str, object]] = []
+        for entry in tabs_raw[: cls.MAX_TABS]:
+            if not isinstance(entry, dict):
+                continue
+            url = str(entry.get("url", "")).strip()
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                continue
+            title = str(entry.get("title", "")).strip() or parsed.netloc
+            pinned = bool(entry.get("pinned", False))
+            tabs.append({"url": url, "title": title, "pinned": pinned})
+        if not tabs:
+            return [], 0
+        active = int(raw.get("active_index", 0))
+        active = max(0, min(active, len(tabs) - 1))
+        return tabs, active
+
+    @classmethod
+    def save(cls, tabs: list[dict[str, object]], active_index: int, path: Path = SESSION_PATH) -> None:
+        cleaned: list[dict[str, object]] = []
+        for entry in tabs[: cls.MAX_TABS]:
+            url = str(entry.get("url", "")).strip()
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                continue
+            cleaned.append(
+                {
+                    "url": url,
+                    "title": str(entry.get("title", "")).strip() or parsed.netloc,
+                    "pinned": bool(entry.get("pinned", False)),
+                }
+            )
+        if not cleaned:
+            try:
+                if path.exists():
+                    path.unlink()
+            except OSError:
+                pass
+            return
+        active = max(0, min(active_index, len(cleaned) - 1))
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps({"active_index": active, "tabs": cleaned}, separators=(",", ":")),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+
+def _build_reader_mode_js(theme: ThemeColors) -> str:
+    colors = json.dumps(
+        {
+            "bg": theme.background.name(),
+            "card": theme.toolbar_bg.name(),
+            "fg": theme.foreground.name(),
+            "muted": theme.muted_foreground.name(),
+            "accent": theme.accent.name(),
+            "border": theme.border.name(),
+        }
+    )
+    return f"""
+(function() {{
+  if (window.__emberReaderActive) {{
+    location.reload();
+    return;
+  }}
+  const C = {colors};
+  const BAD_RE = /nav|header|footer|sidebar|aside|menu|comment|cookie|banner|advert|promo|social|share|related|popup|modal/i;
+  const titleEl = document.querySelector("h1") || document.querySelector("title");
+  const title = (titleEl ? titleEl.textContent : document.title || "").trim() || document.title;
+  const bylineEl = document.querySelector('[rel="author"], .byline, .author, [itemprop="author"]');
+  const byline = bylineEl ? (bylineEl.textContent || "").trim().slice(0, 120) : "";
+
+  function scoreNode(el) {{
+    if (!el || !el.textContent) return 0;
+    const tag = el.tagName;
+    if (tag === "SCRIPT" || tag === "STYLE" || tag === "NAV" || tag === "FOOTER" || tag === "HEADER" || tag === "ASIDE") return -1000;
+    const meta = (el.id || "") + " " + (typeof el.className === "string" ? el.className : "");
+    let score = 0;
+    if (tag === "ARTICLE") score += 400;
+    if (tag === "MAIN") score += 260;
+    if (BAD_RE.test(meta)) score -= 300;
+    const ps = el.querySelectorAll("p");
+    for (const p of ps) {{
+      const txt = (p.textContent || "").trim();
+      if (txt.length >= 40) score += Math.min(txt.length, 400);
+    }}
+    return score;
+  }}
+
+  let best = document.querySelector("article") || document.querySelector("main") || document.body;
+  let bestScore = scoreNode(best);
+  const candidates = document.querySelectorAll("article, main, section, div");
+  for (const el of candidates) {{
+    const s = scoreNode(el);
+    if (s > bestScore) {{
+      bestScore = s;
+      best = el;
+    }}
+  }}
+
+  const clone = best.cloneNode(true);
+  clone.querySelectorAll("script, style, noscript, iframe, form, button, input, nav, aside, footer, svg").forEach(n => n.remove());
+  clone.querySelectorAll("*").forEach(n => {{
+    const meta = (n.id || "") + " " + (typeof n.className === "string" ? n.className : "");
+    if (BAD_RE.test(meta) && (n.textContent || "").trim().length < 400) {{
+      n.remove();
+      return;
+    }}
+    n.removeAttribute("style");
+    n.removeAttribute("class");
+    n.removeAttribute("width");
+    n.removeAttribute("height");
+  }});
+
+  const host = location.hostname.replace(/^www\\./, "");
+  const wrapper = document.createElement("div");
+  wrapper.id = "__ember_reader_root";
+  const headerHtml = `<header class="er-head"><div class="er-meta">${{host}}${{byline ? " · " + byline.replace(/</g, "&lt;") : ""}}</div><h1>${{title.replace(/</g, "&lt;")}}</h1></header>`;
+  wrapper.innerHTML = headerHtml;
+  const bodyDiv = document.createElement("article");
+  bodyDiv.className = "er-body";
+  bodyDiv.appendChild(clone);
+  wrapper.appendChild(bodyDiv);
+
+  document.head.innerHTML = `<meta charset="utf-8"><title>${{title.replace(/</g, "&lt;")}}</title><style>
+    * {{ box-sizing: border-box; }}
+    html, body {{
+      margin: 0; padding: 0;
+      background: ${{C.bg}}; color: ${{C.fg}};
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+      font-size: 18px; line-height: 1.72;
+      -webkit-font-smoothing: antialiased;
+    }}
+    #__ember_reader_root {{
+      max-width: 720px; margin: 36px auto 72px; padding: 36px 40px;
+      background: ${{C.card}}; border: 1px solid ${{C.border}}; border-radius: 16px;
+    }}
+    .er-head {{ border-bottom: 1px solid ${{C.border}}; padding-bottom: 18px; margin-bottom: 24px; }}
+    .er-meta {{ font-size: 13px; color: ${{C.muted}}; margin-bottom: 8px; }}
+    .er-head h1 {{ margin: 0; font-size: 30px; line-height: 1.25; font-weight: 700; color: ${{C.fg}}; }}
+    .er-body h1, .er-body h2, .er-body h3, .er-body h4 {{ line-height: 1.3; margin-top: 1.6em; color: ${{C.fg}}; }}
+    .er-body p {{ margin: 0 0 1.15em; }}
+    .er-body a {{ color: ${{C.accent}}; text-decoration: underline; text-underline-offset: 3px; }}
+    .er-body img {{ max-width: 100%; height: auto; border-radius: 10px; margin: 16px 0; display: block; }}
+    .er-body blockquote {{
+      margin: 20px 0; padding: 8px 18px;
+      border-left: 3px solid ${{C.accent}}; color: ${{C.muted}};
+    }}
+    .er-body pre, .er-body code {{
+      background: ${{C.bg}}; border-radius: 6px; font-family: ui-monospace, monospace; font-size: 0.88em;
+    }}
+    .er-body pre {{ padding: 14px 16px; overflow-x: auto; border: 1px solid ${{C.border}}; }}
+    .er-body code {{ padding: 2px 5px; }}
+    .er-body ul, .er-body ol {{ padding-left: 24px; margin: 0 0 1.2em; }}
+    .er-body li {{ margin-bottom: 0.45em; }}
+  </style>`;
+  document.body.innerHTML = "";
+  document.body.appendChild(wrapper);
+  window.scrollTo(0, 0);
+  window.__emberReaderActive = true;
+}})();
+"""
+
+
 def resolve_url(text: str, engine: SearchEngine | None = None) -> QUrl:
     active_engine = engine or SEARCH_ENGINES[0]
     stripped = text.strip()
@@ -3639,6 +3896,646 @@ def _hide_pill_tooltip(widget: QWidget | None = None, owner: QWidget | None = No
         tooltip.hide_for(widget)
 
 
+class LinkPreviewPill(QWidget):
+    """Subtle bottom-left pill showing the destination URL of hovered links."""
+
+    SHADOW_PAD = 5
+    PILL_HEIGHT = 24
+    H_PAD = 10
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._url = ""
+        self._display_text = ""
+
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setVisible(False)
+
+        self._font = QFont(self.font())
+        self._font.setPixelSize(11)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        if self.isVisible():
+            self.update()
+
+    def show_url(self, url: str, container: QWidget) -> None:
+        cleaned = url.strip()
+        if not cleaned:
+            self.hide_preview()
+            return
+        parent = self.parentWidget()
+        if parent is None or not container.isVisible():
+            return
+        self._url = cleaned
+        box = QRect(container.mapTo(parent, QPoint(0, 0)), container.size())
+        max_pill_w = max(120, min(460, box.width() - 28))
+        fm = QFontMetrics(self._font)
+        self._display_text = fm.elidedText(
+            cleaned,
+            Qt.TextElideMode.ElideMiddle,
+            max_pill_w - self.H_PAD * 2,
+        )
+        pill_w = min(max_pill_w, fm.horizontalAdvance(self._display_text) + self.H_PAD * 2)
+        pill_h = self.PILL_HEIGHT
+        pad = self.SHADOW_PAD
+        x = box.left() + 10
+        y = box.bottom() - pill_h - 8
+        self.setGeometry(x - pad, y - pad, pill_w + pad * 2, pill_h + pad * 2)
+        self.raise_()
+        self.setVisible(True)
+        self.update()
+
+    def hide_preview(self) -> None:
+        self._url = ""
+        self._display_text = ""
+        if self.isVisible():
+            self.setVisible(False)
+
+    def paintEvent(self, event) -> None:
+        if not self._display_text:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pad = float(self.SHADOW_PAD)
+        rect = QRectF(
+            pad + 0.5,
+            pad + 0.5,
+            self.width() - pad * 2.0 - 1.0,
+            self.height() - pad * 2.0 - 1.0,
+        )
+        r = rect.height() / 2.0
+        is_dark = self._theme.background.lightness() < 128
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 50 if is_dark else 20))
+        painter.drawRoundedRect(rect.adjusted(-0.5, 1.0, 0.5, 2.0), r + 0.5, r + 0.5)
+
+        painter.setBrush(self._theme.toolbar_bg)
+        painter.setPen(QPen(self._theme.border, 1.0))
+        painter.drawRoundedRect(rect, r, r)
+
+        painter.setFont(self._font)
+        painter.setPen(self._theme.muted_foreground)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._display_text)
+
+
+class _FindNavButton(QAbstractButton):
+    def __init__(self, kind: str, tooltip: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._kind = kind
+        self._theme = LIGHT_THEME
+        self._hovered = False
+        self.setFixedSize(24, 24)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(tooltip)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self.isDown():
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.button_pressed)
+            painter.drawEllipse(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+        elif self._hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.button_hover)
+            painter.drawEllipse(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+
+        fg = self._theme.foreground if self._hovered else self._theme.muted_foreground
+        pen = QPen(fg, 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        if self._kind == "prev":
+            p = QPainterPath()
+            p.moveTo(cx - 4.0, cy + 1.8)
+            p.lineTo(cx, cy - 2.2)
+            p.lineTo(cx + 4.0, cy + 1.8)
+            painter.drawPath(p)
+        elif self._kind == "next":
+            p = QPainterPath()
+            p.moveTo(cx - 4.0, cy - 1.8)
+            p.lineTo(cx, cy + 2.2)
+            p.lineTo(cx + 4.0, cy - 1.8)
+            painter.drawPath(p)
+        elif self._kind == "close":
+            d = 3.6
+            painter.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
+            painter.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
+
+
+class FindBar(QWidget):
+    """Floating themed Find-in-Page pill bar anchored top-right inside the webview."""
+
+    find_requested = pyqtSignal(str, bool)  # text, backward
+    closed = pyqtSignal()
+
+    SHADOW_PAD = 8
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._anchor_container: QWidget | None = None
+
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setVisible(False)
+
+        pad = self.SHADOW_PAD
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(pad + 12, pad + 6, pad + 8, pad + 6)
+        layout.setSpacing(4)
+
+        self.line_edit = QLineEdit(self)
+        self.line_edit.setFrame(False)
+        self.line_edit.setPlaceholderText("Find in page")
+        self.line_edit.setFixedWidth(175)
+        self.line_edit.installEventFilter(self)
+        self.line_edit.textChanged.connect(self._on_text_changed)
+
+        self._count_label = QLabel("", self)
+        self._count_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._count_label.setMinimumWidth(42)
+        cfont = QFont(self._count_label.font())
+        cfont.setPixelSize(11)
+        self._count_label.setFont(cfont)
+
+        self._prev_btn = _FindNavButton("prev", "Previous match (Shift+Enter)", self)
+        self._prev_btn.clicked.connect(lambda _c=False: self.find_requested.emit(self.line_edit.text(), True))
+
+        self._next_btn = _FindNavButton("next", "Next match (Enter)", self)
+        self._next_btn.clicked.connect(lambda _c=False: self.find_requested.emit(self.line_edit.text(), False))
+
+        self._close_btn = _FindNavButton("close", "Close (Esc)", self)
+        self._close_btn.clicked.connect(self.close_bar)
+
+        layout.addWidget(self.line_edit, 1)
+        layout.addWidget(self._count_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self._prev_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self._next_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self._close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.setFixedSize(336 + pad * 2, 38 + pad * 2)
+        self.set_theme(self._theme)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.line_edit.setStyleSheet(
+            f"QLineEdit {{ background: transparent; border: none; color: {theme.foreground.name()}; "
+            f"selection-background-color: {theme.accent.name()}; selection-color: #ffffff; font-size: 13px; }}"
+        )
+        self._count_label.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
+        self._prev_btn.set_theme(theme)
+        self._next_btn.set_theme(theme)
+        self._close_btn.set_theme(theme)
+        self.update()
+
+    def open_bar(self, container: QWidget) -> None:
+        self._anchor_container = container
+        self.reposition()
+        self.raise_()
+        self.setVisible(True)
+        self.line_edit.setFocus()
+        self.line_edit.selectAll()
+        if self.line_edit.text():
+            self.find_requested.emit(self.line_edit.text(), False)
+
+    def reposition(self) -> None:
+        parent = self.parentWidget()
+        container = self._anchor_container
+        if parent is None or container is None or not container.isVisible():
+            return
+        box = QRect(container.mapTo(parent, QPoint(0, 0)), container.size())
+        pad = self.SHADOW_PAD
+        x = max(8, box.right() - (self.width() - pad * 2) - 14)
+        y = box.top() + 10
+        self.move(x - pad, y - pad)
+        if self.isVisible():
+            self.raise_()
+
+    def close_bar(self) -> None:
+        if self.isVisible():
+            self.setVisible(False)
+            self._count_label.setText("")
+            self.closed.emit()
+
+    def set_match_result(self, active: int, total: int) -> None:
+        if not self.line_edit.text():
+            self._count_label.setText("")
+        elif total <= 0:
+            self._count_label.setText("0 / 0")
+        else:
+            self._count_label.setText(f"{active} / {total}")
+
+    def _on_text_changed(self, text: str) -> None:
+        if not text:
+            self._count_label.setText("")
+        self.find_requested.emit(text, False)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self.line_edit and event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+            if event.key() == Qt.Key.Key_Escape:
+                self.close_bar()
+                return True
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                backward = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                self.find_requested.emit(self.line_edit.text(), backward)
+                return True
+        return super().eventFilter(watched, event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pad = float(self.SHADOW_PAD)
+        rect = QRectF(
+            pad + 0.5,
+            pad + 0.5,
+            self.width() - pad * 2.0 - 1.0,
+            self.height() - pad * 2.0 - 1.0,
+        )
+        r = rect.height() / 2.0
+        is_dark = self._theme.background.lightness() < 128
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 62 if is_dark else 24))
+        painter.drawRoundedRect(rect.adjusted(-1.5, 2.0, 1.5, 4.5), r + 1.5, r + 1.5)
+        painter.setBrush(QColor(0, 0, 0, 90 if is_dark else 36))
+        painter.drawRoundedRect(rect.adjusted(-0.5, 1.0, 0.5, 2.0), r + 0.5, r + 0.5)
+
+        painter.setBrush(self._theme.toolbar_bg)
+        painter.setPen(QPen(self._theme.border, 1.0))
+        painter.drawRoundedRect(rect, r, r)
+
+
+class SiteInfoPopover(QWidget):
+    """Themed in-window popover showing HTTPS status, per-site tracker toggle, and cookie clearing."""
+
+    site_tracker_toggled = pyqtSignal(str, bool)  # host, protect_site
+    clear_site_cookies_requested = pyqtSignal(str)  # host
+
+    SHADOW_PAD = 8
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._host = ""
+        self._is_https = False
+
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setVisible(False)
+
+        pad = self.SHADOW_PAD
+        root = QVBoxLayout(self)
+        root.setContentsMargins(pad + 14, pad + 12, pad + 14, pad + 12)
+        root.setSpacing(10)
+
+        self._host_label = QLabel("", self)
+        hfont = QFont(self._host_label.font())
+        hfont.setPixelSize(13)
+        hfont.setWeight(QFont.Weight.DemiBold)
+        self._host_label.setFont(hfont)
+
+        self._status_label = QLabel("", self)
+        sfont = QFont(self._status_label.font())
+        sfont.setPixelSize(11)
+        self._status_label.setFont(sfont)
+
+        self._divider = QWidget(self)
+        self._divider.setFixedHeight(1)
+
+        tracker_row = QHBoxLayout()
+        tracker_row.setContentsMargins(0, 0, 0, 0)
+        tracker_row.setSpacing(8)
+        self._tracker_label = QLabel("Tracker blocking", self)
+        tfont = QFont(self._tracker_label.font())
+        tfont.setPixelSize(12)
+        self._tracker_label.setFont(tfont)
+        self._tracker_toggle = ToggleSwitch(True, self)
+        self._tracker_toggle.clicked.connect(self._on_tracker_clicked)
+        tracker_row.addWidget(self._tracker_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        tracker_row.addWidget(self._tracker_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._clear_cookies_btn = QPushButton("Clear cookies for this site", self)
+        self._clear_cookies_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._clear_cookies_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clear_cookies_btn.clicked.connect(self._on_clear_cookies)
+
+        root.addWidget(self._host_label)
+        root.addWidget(self._status_label)
+        root.addWidget(self._divider)
+        root.addLayout(tracker_row)
+        root.addWidget(self._clear_cookies_btn)
+
+        self.setFixedWidth(268 + pad * 2)
+        self.set_theme(self._theme)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self._host_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        status_color = theme.accent.name() if self._is_https else theme.close_hover.name()
+        self._status_label.setStyleSheet(f"color: {status_color}; background: transparent;")
+        self._divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
+        self._tracker_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        self._tracker_toggle.set_theme(theme)
+        self._clear_cookies_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {theme.search_bg.name()};
+                color: {theme.foreground.name()};
+                border: 1px solid {theme.tab_divider.name()};
+                border-radius: 8px;
+                padding: 7px 10px;
+                font-size: 12px;
+                font-weight: 500;
+            }}
+            QPushButton:hover {{
+                background-color: {theme.search_hover_bg.name()};
+            }}
+            QPushButton:pressed {{
+                background-color: {theme.tab_divider.name()};
+            }}
+            """
+        )
+        self.update()
+
+    def open_for(
+        self,
+        anchor: QWidget,
+        url: QUrl,
+        global_blocking_on: bool,
+        site_protected: bool,
+    ) -> None:
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        scheme = url.scheme().lower()
+        host = url.host().lower()
+        self._host = host
+        self._is_https = scheme == "https"
+        self._host_label.setText(host or url.toString() or "Local page")
+        if self._is_https:
+            self._status_label.setText("Connection is secure (HTTPS)")
+        elif scheme == "http":
+            self._status_label.setText("Connection is not secure (HTTP)")
+        else:
+            self._status_label.setText("Browser page")
+        status_color = self._theme.accent.name() if self._is_https else self._theme.close_hover.name()
+        self._status_label.setStyleSheet(f"color: {status_color}; background: transparent;")
+
+        self._tracker_toggle.setEnabled(bool(host) and global_blocking_on)
+        self._tracker_toggle.setChecked(site_protected if global_blocking_on else False)
+        self._clear_cookies_btn.setEnabled(bool(host))
+        self._clear_cookies_btn.setText("Clear cookies for this site")
+
+        self.adjustSize()
+        anchor_rect = QRect(anchor.mapTo(parent, QPoint(0, 0)), anchor.size())
+        pad = self.SHADOW_PAD
+        x = max(10, min(anchor_rect.left(), parent.width() - (self.width() - pad * 2) - 10))
+        y = anchor_rect.bottom() + 6
+        self.move(x - pad, y - pad)
+        self.raise_()
+        self.setVisible(True)
+        self.update()
+
+    def _on_tracker_clicked(self) -> None:
+        if self._host:
+            self.site_tracker_toggled.emit(self._host, self._tracker_toggle.isChecked())
+
+    def _on_clear_cookies(self) -> None:
+        if self._host:
+            self.clear_site_cookies_requested.emit(self._host)
+            self._clear_cookies_btn.setText("Cookies & site data cleared")
+            QTimer.singleShot(1400, self.hide)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pad = float(self.SHADOW_PAD)
+        rect = QRectF(
+            pad + 0.5,
+            pad + 0.5,
+            self.width() - pad * 2.0 - 1.0,
+            self.height() - pad * 2.0 - 1.0,
+        )
+        r = 14.0
+        is_dark = self._theme.background.lightness() < 128
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 62 if is_dark else 24))
+        painter.drawRoundedRect(rect.adjusted(-1.5, 2.0, 1.5, 5.0), r + 1.5, r + 1.5)
+        painter.setBrush(QColor(0, 0, 0, 92 if is_dark else 38))
+        painter.drawRoundedRect(rect.adjusted(-0.5, 1.0, 0.5, 2.5), r + 0.5, r + 0.5)
+
+        painter.setBrush(self._theme.toolbar_bg)
+        painter.setPen(QPen(self._theme.border, 1.0))
+        painter.drawRoundedRect(rect, r, r)
+
+
+class SitePermissionDialog(QDialog):
+    def __init__(self, origin_host: str, feature_label: str, theme: ThemeColors, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = theme
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setFixedWidth(360)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(10)
+
+        title = QLabel(f"Allow {origin_host}?", self)
+        tfont = QFont(title.font())
+        tfont.setPixelSize(15)
+        tfont.setWeight(QFont.Weight.DemiBold)
+        title.setFont(tfont)
+        title.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
+        title.setWordWrap(True)
+
+        body = QLabel(f"This site wants permission to access your {feature_label}.", self)
+        bfont = QFont(body.font())
+        bfont.setPixelSize(12)
+        body.setFont(bfont)
+        body.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
+        body.setWordWrap(True)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 6, 0, 0)
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+
+        block_btn = QPushButton("Block", self)
+        block_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        block_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {theme.search_bg.name()};
+                color: {theme.foreground.name()};
+                border: 1px solid {theme.tab_divider.name()};
+                border-radius: 8px;
+                padding: 7px 16px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{ background-color: {theme.search_hover_bg.name()}; }}
+            """
+        )
+        block_btn.clicked.connect(self.reject)
+
+        allow_btn = QPushButton("Allow", self)
+        allow_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        allow_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {theme.accent.name()};
+                color: #ffffff;
+                border: none;
+                border-radius: 8px;
+                padding: 7px 16px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{ background-color: {theme.accent.darker(110).name()}; }}
+            """
+        )
+        allow_btn.clicked.connect(self.accept)
+
+        btn_row.addWidget(block_btn)
+        btn_row.addWidget(allow_btn)
+
+        layout.addWidget(title)
+        layout.addWidget(body)
+        layout.addLayout(btn_row)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        painter.setPen(QPen(self._theme.border, 1.0))
+        painter.setBrush(self._theme.toolbar_bg)
+        painter.drawRoundedRect(rect, 14.0, 14.0)
+
+
+class DevToolsWindow(QMainWindow):
+    """On-demand Chromium DevTools window that frees all resources when closed."""
+
+    closed = pyqtSignal()
+
+    def __init__(self, inspected_page: QWebEnginePage, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._inspected_page: QWebEnginePage | None = inspected_page
+        self.setWindowTitle("Ember Developer Tools")
+        self.resize(920, 620)
+        app_icon = _get_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+
+        self.view = QWebEngineView(self)
+        self.setCentralWidget(self.view)
+        self.attach_page(inspected_page)
+
+    def attach_page(self, page: QWebEnginePage) -> None:
+        if self._inspected_page is not None and self._inspected_page is not page:
+            try:
+                self._inspected_page.setDevToolsPage(None)
+            except RuntimeError:
+                pass
+        self._inspected_page = page
+        try:
+            page.setDevToolsPage(self.view.page())
+        except RuntimeError:
+            pass
+
+    def closeEvent(self, event) -> None:
+        if self._inspected_page is not None:
+            try:
+                self._inspected_page.setDevToolsPage(None)
+            except RuntimeError:
+                pass
+            self._inspected_page = None
+        self.closed.emit()
+        self.deleteLater()
+        super().closeEvent(event)
+
+
+class SidebarFilterBar(QWidget):
+    """Compact themed filter box for History, Favourites, and Passwords sidebars."""
+
+    text_changed = pyqtSignal(str)
+
+    def __init__(self, placeholder: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self.setFixedHeight(32)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 0, 8, 0)
+        layout.setSpacing(6)
+
+        self._icon = SearchIcon(self)
+        self.line_edit = QLineEdit(self)
+        self.line_edit.setFrame(False)
+        self.line_edit.setPlaceholderText(placeholder)
+        self.line_edit.textChanged.connect(self._on_text_changed)
+
+        self._clear_btn = _FindNavButton("close", "Clear filter", self)
+        self._clear_btn.setFixedSize(20, 20)
+        self._clear_btn.setVisible(False)
+        self._clear_btn.clicked.connect(self.line_edit.clear)
+
+        layout.addWidget(self._icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.line_edit, 1)
+        layout.addWidget(self._clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.set_theme(self._theme)
+
+    def text(self) -> str:
+        return self.line_edit.text().strip()
+
+    def clear(self) -> None:
+        self.line_edit.clear()
+
+    def _on_text_changed(self, text: str) -> None:
+        self._clear_btn.setVisible(bool(text))
+        self.text_changed.emit(text.strip())
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self._icon.set_color(theme.muted_foreground)
+        self._clear_btn.set_theme(theme)
+        self.line_edit.setStyleSheet(
+            f"QLineEdit {{ background: transparent; border: none; color: {theme.foreground.name()}; "
+            f"selection-background-color: {theme.accent.name()}; selection-color: #ffffff; font-size: 12px; }}"
+        )
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        r = rect.height() / 2.0
+        painter.setPen(QPen(self._theme.tab_divider, 1.0))
+        painter.setBrush(self._theme.toolbar_bg)
+        painter.drawRoundedRect(rect, r, r)
+
+
 class SearchSuggestionsPopup(QWidget):
     """Google-style themed search suggestions dropdown overlay (Wayland-safe)."""
 
@@ -4027,6 +4924,7 @@ class ToolbarIconButton(QAbstractButton):
         "back": "Back",
         "forward": "Forward",
         "refresh": "Refresh",
+        "stop": "Stop loading",
         "home": "Home",
         "favourites": "Favourites",
         "downloads": "Downloads",
@@ -4045,6 +4943,17 @@ class ToolbarIconButton(QAbstractButton):
         self.setFixedSize(32, 32)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setMouseTracking(True)
+
+    def set_kind(self, kind: str) -> None:
+        if self._kind != kind:
+            self._kind = kind
+            self._tooltip_text = self.TOOLTIPS.get(kind, "")
+            if self._hovered:
+                _update_pill_tooltip(self, self._tooltip_text)
+            self.update()
+
+    def kind(self) -> str:
+        return self._kind
 
     def set_theme(self, theme: ThemeColors) -> None:
         self._theme = theme
@@ -4147,6 +5056,11 @@ class ToolbarIconButton(QAbstractButton):
             arrow.lineTo(tx, ty)
             arrow.lineTo(tx - 3.0, ty)
             painter.drawPath(arrow)
+
+        elif self._kind == "stop":
+            d = 4.6
+            painter.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
+            painter.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
 
         elif self._kind == "home":
             roof = QPainterPath()
@@ -4322,8 +5236,165 @@ class SearchFavouriteButton(QAbstractButton):
         painter.drawPath(star)
 
 
+class SiteInfoButton(QAbstractButton):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._hovered = False
+        self._secure = True
+        self._tooltip_text = "Site information"
+
+        self.setFixedSize(24, 24)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_secure(self, secure: bool) -> None:
+        self._secure = secure
+        self._tooltip_text = "Connection is secure — Site info" if secure else "Not secure (HTTP) — Site info"
+        if self._hovered:
+            _update_pill_tooltip(self, self._tooltip_text)
+        self.update()
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        _show_pill_tooltip(self, self._tooltip_text, "below")
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        _hide_pill_tooltip(self)
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        _hide_pill_tooltip(self)
+        super().mousePressEvent(event)
+
+    def hideEvent(self, event) -> None:
+        _hide_pill_tooltip(self)
+        super().hideEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self.isDown():
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.button_pressed)
+            painter.drawEllipse(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+        elif self._hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.button_hover)
+            painter.drawEllipse(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        if self._secure:
+            fg = self._theme.foreground if self._hovered else self._theme.muted_foreground
+            pen = QPen(fg, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(QRectF(cx - 4.0, cy - 0.5, 8.0, 5.8), 1.4, 1.4)
+            painter.drawArc(QRectF(cx - 2.6, cy - 4.8, 5.2, 5.8), 0, 180 * 16)
+        else:
+            fg = self._theme.close_hover
+            pen = QPen(fg, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            tri = QPainterPath()
+            tri.moveTo(cx, cy - 5.2)
+            tri.lineTo(cx + 5.2, cy + 4.4)
+            tri.lineTo(cx - 5.2, cy + 4.4)
+            tri.closeSubpath()
+            painter.drawPath(tri)
+            painter.drawLine(QPointF(cx, cy - 1.8), QPointF(cx, cy + 1.1))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fg)
+            painter.drawEllipse(QPointF(cx, cy + 2.8), 0.9, 0.9)
+
+
+class ReaderModeButton(QAbstractButton):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._hovered = False
+        self._active = False
+        self._tooltip_text = "Reader mode"
+
+        self.setFixedSize(26, 26)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_active(self, active: bool) -> None:
+        if self._active != active:
+            self._active = active
+            self._tooltip_text = "Exit reader mode" if active else "Reader mode"
+            if self._hovered:
+                _update_pill_tooltip(self, self._tooltip_text)
+            self.update()
+
+    def is_active(self) -> bool:
+        return self._active
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        _show_pill_tooltip(self, self._tooltip_text, "below")
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        _hide_pill_tooltip(self)
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        _hide_pill_tooltip(self)
+        super().mousePressEvent(event)
+
+    def hideEvent(self, event) -> None:
+        _hide_pill_tooltip(self)
+        super().hideEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        bg: QColor | None = None
+        if self.isDown():
+            bg = self._theme.button_pressed
+        elif self._hovered or self._active:
+            bg = self._theme.button_hover
+        if bg is not None:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(bg)
+            painter.drawEllipse(QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0))
+
+        fg = self._theme.accent if self._active else (self._theme.foreground if self._hovered else self._theme.muted_foreground)
+        pen = QPen(fg, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        painter.drawRoundedRect(QRectF(cx - 5.2, cy - 5.6, 10.4, 11.2), 1.8, 1.8)
+        painter.drawLine(QPointF(cx - 2.8, cy - 2.4), QPointF(cx + 2.8, cy - 2.4))
+        painter.drawLine(QPointF(cx - 2.8, cy + 0.2), QPointF(cx + 2.8, cy + 0.2))
+        painter.drawLine(QPointF(cx - 2.8, cy + 2.8), QPointF(cx + 1.0, cy + 2.8))
+
+
 class SearchBar(QWidget):
     favourite_toggled = pyqtSignal()
+    site_info_requested = pyqtSignal()
+    reader_mode_toggled = pyqtSignal()
     query_edited = pyqtSignal(str)
     focus_lost = pyqtSignal()
 
@@ -4340,10 +5411,14 @@ class SearchBar(QWidget):
         self.setCursor(Qt.CursorShape.IBeamCursor)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 0, 6, 0)
-        layout.setSpacing(8)
+        layout.setContentsMargins(10, 0, 6, 0)
+        layout.setSpacing(6)
 
         self.icon = SearchIcon(self)
+        self.site_info_button = SiteInfoButton(self)
+        self.site_info_button.setVisible(False)
+        self.site_info_button.clicked.connect(self.site_info_requested.emit)
+
         self.line_edit = QLineEdit(self)
         self.line_edit.setFrame(False)
         self.line_edit.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -4352,12 +5427,18 @@ class SearchBar(QWidget):
         self.line_edit.installEventFilter(self)
         self.line_edit.textEdited.connect(self.query_edited.emit)
 
+        self.reader_button = ReaderModeButton(self)
+        self.reader_button.setVisible(False)
+        self.reader_button.clicked.connect(self.reader_mode_toggled.emit)
+
         self.favourite_button = SearchFavouriteButton(self)
         self.favourite_button.setVisible(False)
         self.favourite_button.clicked.connect(self.favourite_toggled.emit)
 
         layout.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self.site_info_button, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.line_edit, 1)
+        layout.addWidget(self.reader_button, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.favourite_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.set_theme(self._theme)
@@ -4365,12 +5446,26 @@ class SearchBar(QWidget):
     def set_favourited(self, favourited: bool) -> None:
         self.favourite_button.set_favourited(favourited)
 
+    def set_site_security(self, scheme: str) -> None:
+        lower = scheme.lower()
+        if lower in ("http", "https"):
+            self.site_info_button.set_secure(lower == "https")
+            self.site_info_button.setVisible(True)
+        else:
+            self.site_info_button.setVisible(False)
+
+    def set_reader_mode(self, active: bool) -> None:
+        self.reader_button.set_active(active)
+        self.reader_button.setVisible(active or self._hovered)
+
     def set_engine_name(self, name: str) -> None:
         self.line_edit.setPlaceholderText(f"Search {name} or enter address")
 
     def set_theme(self, theme: ThemeColors) -> None:
         self._theme = theme
         self._sync_icon_color()
+        self.site_info_button.set_theme(theme)
+        self.reader_button.set_theme(theme)
         self.favourite_button.set_theme(theme)
 
         palette = self.line_edit.palette()
@@ -4401,12 +5496,14 @@ class SearchBar(QWidget):
     def enterEvent(self, event: QEvent) -> None:
         self._hovered = True
         self.favourite_button.setVisible(True)
+        self.reader_button.setVisible(True)
         self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
         self._hovered = False
         self.favourite_button.setVisible(False)
+        self.reader_button.setVisible(self.reader_button.is_active())
         self.update()
         super().leaveEvent(event)
 
@@ -4637,6 +5734,10 @@ class WindowSurface(QWidget):
 class BrowserTab:
     title: str = "New tab"
     icon: QIcon | None = None
+    pinned: bool = False
+    audible: bool = False
+    muted: bool = False
+    sleeping: bool = False
 
 
 class TitleBar(QWidget):
@@ -4645,6 +5746,7 @@ class TitleBar(QWidget):
     TAB_BOTTOM_RADIUS = 10.0
     TOOLBAR_CORNER_RADIUS = TopBar.TOP_CORNER_RADIUS
     TAB_START_X = 21.0
+    PINNED_TAB_WIDTH = 42.0
     MAX_TAB_WIDTH = 220.0
     MIN_TAB_WIDTH = 72.0
     NEW_TAB_BUTTON_SIZE = 28.0
@@ -4655,6 +5757,9 @@ class TitleBar(QWidget):
     tab_added = pyqtSignal(int)
     tab_closed = pyqtSignal(int)
     active_tab_changed = pyqtSignal(int)
+    tab_moved = pyqtSignal(int, int)
+    tab_mute_toggled = pyqtSignal(int)
+    tab_context_menu_requested = pyqtSignal(int, QPoint)
     last_tab_closed = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -4662,12 +5767,16 @@ class TitleBar(QWidget):
         self._theme = LIGHT_THEME
         self._drag_origin: QPoint | None = None
         self._dragging = False
+        self._drag_tab_index: int | None = None
+        self._drag_tab_start_x: float = 0.0
 
         self._tabs: list[BrowserTab] = []
         self._active_index = -1
         self._hovered_tab: int | None = None
         self._hovered_close: int | None = None
         self._pressed_close: int | None = None
+        self._hovered_audio: int | None = None
+        self._pressed_audio: int | None = None
         self._hovered_new_tab = False
         self._pressed_new_tab = False
 
@@ -4719,6 +5828,72 @@ class TitleBar(QWidget):
             self._tabs[index].icon = icon if not icon.isNull() else None
             self.update()
 
+    def tab_count(self) -> int:
+        return len(self._tabs)
+
+    def active_index(self) -> int:
+        return self._active_index
+
+    def is_tab_pinned(self, index: int) -> bool:
+        return 0 <= index < len(self._tabs) and self._tabs[index].pinned
+
+    def tab_title(self, index: int) -> str:
+        if 0 <= index < len(self._tabs):
+            return self._tabs[index].title
+        return ""
+
+    def select_tab(self, index: int) -> None:
+        if 0 <= index < len(self._tabs) and index != self._active_index:
+            self._active_index = index
+            self.active_tab_changed.emit(index)
+            self.update()
+
+    def set_tab_audio(self, index: int, audible: bool, muted: bool) -> None:
+        if 0 <= index < len(self._tabs):
+            tab = self._tabs[index]
+            if tab.audible != audible or tab.muted != muted:
+                tab.audible = audible
+                tab.muted = muted
+                self.update()
+
+    def set_tab_sleeping(self, index: int, sleeping: bool) -> None:
+        if 0 <= index < len(self._tabs):
+            if self._tabs[index].sleeping != sleeping:
+                self._tabs[index].sleeping = sleeping
+                self.update()
+
+    def move_tab(self, from_index: int, to_index: int) -> None:
+        if (
+            from_index == to_index
+            or not (0 <= from_index < len(self._tabs))
+            or not (0 <= to_index < len(self._tabs))
+        ):
+            return
+        tab = self._tabs.pop(from_index)
+        self._tabs.insert(to_index, tab)
+        if self._active_index == from_index:
+            self._active_index = to_index
+        elif from_index < self._active_index <= to_index:
+            self._active_index -= 1
+        elif to_index <= self._active_index < from_index:
+            self._active_index += 1
+        self.tab_moved.emit(from_index, to_index)
+        self.update()
+
+    def set_tab_pinned(self, index: int, pinned: bool) -> int:
+        if not (0 <= index < len(self._tabs)):
+            return index
+        if self._tabs[index].pinned == pinned:
+            return index
+        self._tabs[index].pinned = pinned
+        pinned_count = sum(1 for i, t in enumerate(self._tabs) if t.pinned and i != index)
+        target = pinned_count if pinned else max(0, pinned_count)
+        if target != index:
+            self.move_tab(index, target)
+            return target
+        self.update()
+        return index
+
     def close_tab(self, index: int) -> None:
         if not (0 <= index < len(self._tabs)):
             return
@@ -4735,30 +5910,36 @@ class TitleBar(QWidget):
         self._hovered_tab = None
         self._hovered_close = None
         self._pressed_close = None
+        self._hovered_audio = None
+        self._pressed_audio = None
         self.tab_closed.emit(index)
         self.active_tab_changed.emit(self._active_index)
         self.update()
 
     def _compute_layout(self) -> tuple[list[QRectF], QRectF]:
-        count = max(1, len(self._tabs))
+        pinned_count = sum(1 for t in self._tabs if t.pinned)
+        normal_count = max(0, len(self._tabs) - pinned_count)
+        pinned_total = pinned_count * self.PINNED_TAB_WIDTH
         available = max(
             self.MIN_TAB_WIDTH,
             float(self.width())
             - self.TAB_START_X
+            - pinned_total
             - self.CONTROLS_RESERVE
             - self.DRAG_RESERVE
             - self.NEW_TAB_GAP
             - self.NEW_TAB_BUTTON_SIZE,
         )
-        tab_w = min(self.MAX_TAB_WIDTH, available / count)
+        tab_w = min(self.MAX_TAB_WIDTH, available / max(1, normal_count))
         tab_w = max(44.0, tab_w)
 
         tab_h = float(self.height()) - self.TAB_TOP
         tab_rects: list[QRectF] = []
         x = self.TAB_START_X
-        for _ in range(len(self._tabs)):
-            tab_rects.append(QRectF(x, self.TAB_TOP, tab_w, tab_h))
-            x += tab_w
+        for tab in self._tabs:
+            w = self.PINNED_TAB_WIDTH if tab.pinned else tab_w
+            tab_rects.append(QRectF(x, self.TAB_TOP, w, tab_h))
+            x += w
 
         max_btn_x = float(self.width()) - self.CONTROLS_RESERVE - self.NEW_TAB_BUTTON_SIZE
         btn_x = min(x + self.NEW_TAB_GAP, max_btn_x)
@@ -4773,7 +5954,24 @@ class TitleBar(QWidget):
         y = tab_rect.top() + (tab_rect.height() - size) / 2.0
         return QRectF(x, y, size, size)
 
+    def _audio_rect_for_tab(self, index: int, tab_rect: QRectF) -> QRectF | None:
+        tab = self._tabs[index]
+        if not (tab.audible or tab.muted):
+            return None
+        if tab.pinned:
+            return QRectF(tab_rect.right() - 15.0, tab_rect.bottom() - 15.0, 14.0, 14.0)
+        size = 18.0
+        if self._show_close_button(index, tab_rect):
+            close_r = self._close_rect_for_tab(tab_rect)
+            x = close_r.left() - size - 3.0
+        else:
+            x = tab_rect.right() - size - 8.0
+        y = tab_rect.top() + (tab_rect.height() - size) / 2.0
+        return QRectF(x, y, size, size)
+
     def _show_close_button(self, index: int, tab_rect: QRectF) -> bool:
+        if self._tabs[index].pinned:
+            return False
         if index == self._active_index:
             return True
         if index == self._hovered_tab:
@@ -4847,16 +6045,55 @@ class TitleBar(QWidget):
         painter.drawEllipse(center, r * 0.48, r)
         painter.drawLine(QPointF(center.x() - r + 0.6, center.y()), QPointF(center.x() + r - 0.6, center.y()))
 
+    def _draw_audio_icon(self, painter: QPainter, rect: QRectF, muted: bool, hovered: bool) -> None:
+        if hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.button_hover)
+            painter.drawEllipse(rect)
+        fg = self._theme.muted_foreground if muted else self._theme.accent
+        if hovered:
+            fg = self._theme.foreground
+        pen = QPen(fg, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        cx = rect.center().x()
+        cy = rect.center().y()
+        spk = QPainterPath()
+        spk.moveTo(cx - 4.2, cy - 1.6)
+        spk.lineTo(cx - 2.2, cy - 1.6)
+        spk.lineTo(cx + 0.4, cy - 3.8)
+        spk.lineTo(cx + 0.4, cy + 3.8)
+        spk.lineTo(cx - 2.2, cy + 1.6)
+        spk.lineTo(cx - 4.2, cy + 1.6)
+        spk.closeSubpath()
+        painter.drawPath(spk)
+        if muted:
+            painter.drawLine(QPointF(cx + 2.0, cy - 2.2), QPointF(cx + 5.0, cy + 2.2))
+            painter.drawLine(QPointF(cx + 5.0, cy - 2.2), QPointF(cx + 2.0, cy + 2.2))
+        else:
+            painter.drawArc(QRectF(cx - 0.8, cy - 3.0, 4.4, 6.0), -50 * 16, 100 * 16)
+
     def _draw_tab_content(self, painter: QPainter, index: int, tab_rect: QRectF) -> None:
+        tab = self._tabs[index]
         is_active = index == self._active_index
         show_close = self._show_close_button(index, tab_rect)
         close_rect = self._close_rect_for_tab(tab_rect)
+        audio_rect = self._audio_rect_for_tab(index, tab_rect)
 
         fg = self._theme.foreground if is_active else self._theme.muted_foreground
-        icon_center = QPointF(tab_rect.left() + 18.0, tab_rect.center().y())
-        tab_icon = self._tabs[index].icon
+        if tab.sleeping and not is_active:
+            fg = QColor(fg)
+            fg.setAlpha(155)
+
+        icon_center = QPointF(
+            tab_rect.center().x() if tab.pinned else (tab_rect.left() + 18.0),
+            tab_rect.center().y(),
+        )
+        tab_icon = tab.icon
+        painter.save()
+        if tab.sleeping and not is_active:
+            painter.setOpacity(0.55)
         if tab_icon is not None and not tab_icon.isNull():
-            painter.save()
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             icon_rect = QRect(
                 int(round(icon_center.x() - 8.0)),
@@ -4865,29 +6102,52 @@ class TitleBar(QWidget):
                 16,
             )
             tab_icon.paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter)
-            painter.restore()
         else:
             self._draw_tab_icon(painter, icon_center, fg)
+        painter.restore()
 
-        text_left = tab_rect.left() + 31.0
-        text_right = (close_rect.left() - 6.0) if show_close else (tab_rect.right() - 10.0)
-        if text_right > text_left + 8.0:
-            font = QFont(self.font())
-            font.setPixelSize(12)
-            painter.setFont(font)
-            metrics = QFontMetrics(font)
-            elided = metrics.elidedText(
-                self._tabs[index].title,
-                Qt.TextElideMode.ElideRight,
-                int(text_right - text_left),
+        if tab.sleeping and not is_active:
+            badge_cx = icon_center.x() + 6.0
+            badge_cy = icon_center.y() + 5.5
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._theme.background)
+            painter.drawEllipse(QPointF(badge_cx, badge_cy), 3.6, 3.6)
+            painter.setPen(QPen(self._theme.muted_foreground, 1.1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawArc(
+                QRectF(badge_cx - 2.3, badge_cy - 2.3, 4.6, 4.6),
+                40 * 16,
+                240 * 16,
             )
-            painter.setPen(fg)
-            text_rect = QRectF(text_left, tab_rect.top(), text_right - text_left, tab_rect.height())
-            painter.drawText(
-                text_rect,
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                elided,
-            )
+
+        if not tab.pinned:
+            text_left = tab_rect.left() + 31.0
+            if audio_rect is not None:
+                text_right = audio_rect.left() - 4.0
+            elif show_close:
+                text_right = close_rect.left() - 6.0
+            else:
+                text_right = tab_rect.right() - 10.0
+            if text_right > text_left + 8.0:
+                font = QFont(self.font())
+                font.setPixelSize(12)
+                painter.setFont(font)
+                metrics = QFontMetrics(font)
+                elided = metrics.elidedText(
+                    tab.title,
+                    Qt.TextElideMode.ElideRight,
+                    int(text_right - text_left),
+                )
+                painter.setPen(fg)
+                text_rect = QRectF(text_left, tab_rect.top(), text_right - text_left, tab_rect.height())
+                painter.drawText(
+                    text_rect,
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    elided,
+                )
+
+        if audio_rect is not None:
+            self._draw_audio_icon(painter, audio_rect, tab.muted, self._hovered_audio == index)
 
         if show_close:
             bg: QColor | None = None
@@ -4994,38 +6254,59 @@ class TitleBar(QWidget):
             if rect.contains(pos):
                 if self._show_close_button(i, rect) and self._close_rect_for_tab(rect).contains(pos):
                     return ("close", i)
+                audio_rect = self._audio_rect_for_tab(i, rect)
+                if audio_rect is not None and audio_rect.contains(pos):
+                    return ("audio", i)
                 return ("tab", i)
         return ("empty", None)
 
     def _update_hover(self, pos: QPointF) -> None:
         kind, idx = self._hit_test(pos)
-        new_hovered_tab = idx if kind in ("tab", "close") else None
+        new_hovered_tab = idx if kind in ("tab", "close", "audio") else None
         new_hovered_close = idx if kind == "close" else None
+        new_hovered_audio = idx if kind == "audio" else None
         new_hovered_new_tab = kind == "new_tab"
 
         if (
             new_hovered_tab != self._hovered_tab
             or new_hovered_close != self._hovered_close
+            or new_hovered_audio != self._hovered_audio
             or new_hovered_new_tab != self._hovered_new_tab
         ):
             self._hovered_tab = new_hovered_tab
             self._hovered_close = new_hovered_close
+            self._hovered_audio = new_hovered_audio
             self._hovered_new_tab = new_hovered_new_tab
             self.update()
 
     def leaveEvent(self, event: QEvent) -> None:
-        if self._hovered_tab is not None or self._hovered_close is not None or self._hovered_new_tab:
+        if (
+            self._hovered_tab is not None
+            or self._hovered_close is not None
+            or self._hovered_audio is not None
+            or self._hovered_new_tab
+        ):
             self._hovered_tab = None
             self._hovered_close = None
+            self._hovered_audio = None
             self._hovered_new_tab = False
             self.update()
         super().leaveEvent(event)
+
+    def contextMenuEvent(self, event) -> None:
+        pos = QPointF(event.pos())
+        kind, idx = self._hit_test(pos)
+        if kind in ("tab", "close", "audio") and idx is not None:
+            self.tab_context_menu_requested.emit(idx, event.globalPos())
+            event.accept()
+            return
+        super().contextMenuEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
         kind, idx = self._hit_test(pos)
 
-        if event.button() == Qt.MouseButton.MiddleButton and kind in ("tab", "close") and idx is not None:
+        if event.button() == Qt.MouseButton.MiddleButton and kind in ("tab", "close", "audio") and idx is not None:
             self.close_tab(idx)
             event.accept()
             return
@@ -5041,11 +6322,18 @@ class TitleBar(QWidget):
                 self.update()
                 event.accept()
                 return
+            if kind == "audio" and idx is not None:
+                self._pressed_audio = idx
+                self.update()
+                event.accept()
+                return
             if kind == "tab" and idx is not None:
                 if idx != self._active_index:
                     self._active_index = idx
                     self.active_tab_changed.emit(idx)
                     self.update()
+                self._drag_tab_index = idx
+                self._drag_tab_start_x = pos.x()
                 event.accept()
                 return
 
@@ -5057,7 +6345,32 @@ class TitleBar(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        self._update_hover(event.position())
+        pos = event.position()
+        if self._drag_tab_index is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            idx = self._drag_tab_index
+            if 0 <= idx < len(self._tabs) and abs(pos.x() - self._drag_tab_start_x) >= 8.0:
+                tab_rects, _ = self._compute_layout()
+                is_pinned = self._tabs[idx].pinned
+                for other_idx, other_rect in enumerate(tab_rects):
+                    if other_idx == idx or self._tabs[other_idx].pinned != is_pinned:
+                        continue
+                    if other_idx < idx and pos.x() < other_rect.center().x():
+                        self.move_tab(idx, other_idx)
+                        self._drag_tab_index = other_idx
+                        self._drag_tab_start_x = pos.x()
+                        event.accept()
+                        return
+                    if other_idx > idx and pos.x() > other_rect.center().x():
+                        self.move_tab(idx, other_idx)
+                        self._drag_tab_index = other_idx
+                        self._drag_tab_start_x = pos.x()
+                        event.accept()
+                        return
+            self._update_hover(pos)
+            event.accept()
+            return
+
+        self._update_hover(pos)
         if (
             self._drag_origin is not None
             and not self._dragging
@@ -5077,6 +6390,7 @@ class TitleBar(QWidget):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             kind, idx = self._hit_test(event.position())
+            self._drag_tab_index = None
             if self._pressed_new_tab:
                 self._pressed_new_tab = False
                 if kind == "new_tab":
@@ -5094,9 +6408,19 @@ class TitleBar(QWidget):
                     self.update()
                 event.accept()
                 return
+            if self._pressed_audio is not None:
+                target = self._pressed_audio
+                self._pressed_audio = None
+                if kind == "audio" and idx == target:
+                    self.tab_mute_toggled.emit(target)
+                else:
+                    self.update()
+                event.accept()
+                return
 
         self._drag_origin = None
         self._dragging = False
+        self._drag_tab_index = None
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
@@ -5155,6 +6479,41 @@ class RoundedContentArea(QWidget):
         painter.drawPath(path)
 
 
+class _LoadProgressOverlay(QWidget):
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._theme = LIGHT_THEME
+        self._progress = 0
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setVisible(False)
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        if self.isVisible():
+            self.update()
+
+    def set_progress(self, progress: int) -> None:
+        clamped = max(0, min(100, int(progress)))
+        self._progress = clamped
+        if 0 < clamped < 100:
+            self.raise_()
+            self.setVisible(True)
+            self.update()
+        else:
+            self.setVisible(False)
+
+    def paintEvent(self, event) -> None:
+        if self._progress <= 0 or self._progress >= 100:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = max(8.0, self.width() * (self._progress / 100.0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._theme.accent)
+        painter.drawRoundedRect(QRectF(0.0, 0.0, w, float(self.height())), 1.0, 1.0)
+
+
 class WebViewContainer(QWidget):
     def __init__(self, corner_radius: int = 10, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -5169,9 +6528,24 @@ class WebViewContainer(QWidget):
         self.web_stack.installEventFilter(self)
         layout.addWidget(self.web_stack)
 
+        self._progress_bar = _LoadProgressOverlay(self)
+
     def set_theme(self, theme: ThemeColors) -> None:
         self._theme = theme
+        self._progress_bar.set_theme(theme)
         self.update()
+
+    def set_load_progress(self, progress: int) -> None:
+        self._sync_progress_geometry()
+        self._progress_bar.set_progress(progress)
+
+    def _sync_progress_geometry(self) -> None:
+        inset = max(4, self._corner_radius - 3)
+        self._progress_bar.setGeometry(inset, 1, max(0, self.width() - inset * 2), 2)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_progress_geometry()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if watched is self.web_stack and event.type() == QEvent.Type.Resize:
@@ -5475,11 +6849,23 @@ class FavouritesSidebar(QWidget):
         self._list_layout.setSpacing(4)
         self._scroll_area.setWidget(self._list_container)
 
+        self._filter_wrap = QWidget(self)
+        filter_layout = QVBoxLayout(self._filter_wrap)
+        filter_layout.setContentsMargins(8, 8, 8, 2)
+        filter_layout.setSpacing(0)
+        self._filter_bar = SidebarFilterBar("Filter favourites...", self._filter_wrap)
+        self._filter_bar.text_changed.connect(self._on_filter_changed)
+        filter_layout.addWidget(self._filter_bar)
+
         root_layout.addWidget(header)
         root_layout.addWidget(self._header_divider)
+        root_layout.addWidget(self._filter_wrap)
         root_layout.addWidget(self._scroll_area, 1)
 
         self._store.changed.connect(self._mark_dirty_or_refresh)
+
+    def _on_filter_changed(self, _text: str) -> None:
+        self._mark_dirty_or_refresh()
 
     def _mark_dirty_or_refresh(self) -> None:
         if self.isVisible():
@@ -5499,6 +6885,8 @@ class FavouritesSidebar(QWidget):
         self._title_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
         self._close_button.set_theme(theme)
         self._header_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
+        self._filter_wrap.setStyleSheet("background: transparent;")
+        self._filter_bar.set_theme(theme)
         self._scroll_area.viewport().setStyleSheet("background: transparent;")
         self._list_container.setStyleSheet("background: transparent;")
         handle_color = theme.tab_separator.name()
@@ -5536,9 +6924,17 @@ class FavouritesSidebar(QWidget):
                 widget.deleteLater()
 
         favourites = self._store.items()
+        q = self._filter_bar.text().lower()
+        if q:
+            favourites = [
+                f for f in favourites
+                if q in f.title.lower() or q in f.url.lower()
+            ]
         if not favourites:
             empty_label = QLabel(
-                "No favourites yet.\nHover the search bar and click the star to save a page.",
+                "No matching favourites."
+                if q
+                else "No favourites yet.\nHover the search bar and click the star to save a page.",
                 self._list_container,
             )
             empty_label.setWordWrap(True)
@@ -6330,13 +7726,33 @@ class HistorySidebar(QWidget):
         footer_layout.addWidget(self._page_label, 1, Qt.AlignmentFlag.AlignVCenter)
         footer_layout.addWidget(self._next_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        self._filter_wrap = QWidget(self)
+        filter_layout = QVBoxLayout(self._filter_wrap)
+        filter_layout.setContentsMargins(8, 8, 8, 2)
+        filter_layout.setSpacing(0)
+        self._filter_bar = SidebarFilterBar("Filter history...", self._filter_wrap)
+        self._filter_bar.text_changed.connect(self._on_filter_changed)
+        filter_layout.addWidget(self._filter_bar)
+
         root_layout.addWidget(header)
         root_layout.addWidget(self._header_divider)
+        root_layout.addWidget(self._filter_wrap)
         root_layout.addWidget(self._scroll_area, 1)
         root_layout.addWidget(self._footer_divider)
         root_layout.addWidget(self._footer)
 
         self._store.changed.connect(self._mark_dirty_or_refresh)
+
+    def _on_filter_changed(self, _text: str) -> None:
+        self._current_page = 0
+        self._mark_dirty_or_refresh()
+
+    def _filtered_entries(self) -> list[HistoryEntry]:
+        entries = self._store.entries()
+        q = self._filter_bar.text().lower()
+        if q:
+            return [e for e in entries if q in e.title.lower() or q in e.url.lower()]
+        return entries
 
     def _mark_dirty_or_refresh(self) -> None:
         if self.isVisible():
@@ -6362,7 +7778,7 @@ class HistorySidebar(QWidget):
             self._scroll_area.verticalScrollBar().setValue(0)
 
     def _next_page(self) -> None:
-        total_pages = self._total_pages(len(self._store.entries()))
+        total_pages = self._total_pages(len(self._filtered_entries()))
         if self._current_page + 1 < total_pages:
             self._current_page += 1
             self.refresh()
@@ -6377,6 +7793,8 @@ class HistorySidebar(QWidget):
         self._range_label.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
         self._close_button.set_theme(theme)
         self._header_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
+        self._filter_wrap.setStyleSheet("background: transparent;")
+        self._filter_bar.set_theme(theme)
         self._footer_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
         self._page_label.setStyleSheet(f"color: {theme.muted_foreground.name()}; background: transparent;")
         self._prev_button.set_theme(theme)
@@ -6416,14 +7834,15 @@ class HistorySidebar(QWidget):
             if widget is not None:
                 widget.deleteLater()
 
-        entries = self._store.entries()
+        entries = self._filtered_entries()
+        q = self._filter_bar.text()
         total_pages = self._total_pages(len(entries))
         if self._current_page >= total_pages:
             self._current_page = total_pages - 1
 
         if not entries:
             empty_label = QLabel(
-                "No browsing history in the last 7 days.",
+                "No matching history entries." if q else "No browsing history in the last 7 days.",
                 self._list_container,
             )
             empty_label.setWordWrap(True)
@@ -7068,6 +8487,8 @@ class MenuSidebar(QWidget):
     print_requested = pyqtSignal()
     save_page_requested = pyqtSignal()
     view_source_requested = pyqtSignal()
+    find_in_page_requested = pyqtSignal()
+    devtools_requested = pyqtSignal()
     reload_requested = pyqtSignal()
     quit_requested = pyqtSignal()
     close_requested = pyqtSignal()
@@ -7193,9 +8614,11 @@ class MenuSidebar(QWidget):
 
         tools_card = MenuCard(self._body)
         self._cards.append(tools_card)
+        self._add_card_row(tools_card, "zoom", "Find in page", shortcut="Ctrl+F", signal=self.find_in_page_requested)
         self._add_card_row(tools_card, "print", "Print", shortcut="Ctrl+P", signal=self.print_requested)
         self._add_card_row(tools_card, "save", "Save page", shortcut="Ctrl+S", signal=self.save_page_requested)
         self._add_card_row(tools_card, "source", "View page source", shortcut="Ctrl+U", signal=self.view_source_requested)
+        self._add_card_row(tools_card, "source", "Developer tools", shortcut="F12", signal=self.devtools_requested)
         self._add_card_row(tools_card, "refresh", "Reload page", shortcut="Ctrl+R", signal=self.reload_requested)
         self._add_card_row(tools_card, "exit", "Exit", shortcut="Ctrl+Q", signal=self.quit_requested)
         body_layout.addWidget(tools_card)
@@ -7776,11 +9199,23 @@ class PasswordsSidebar(QWidget):
         self._list_layout.setSpacing(8)
         self._scroll_area.setWidget(self._list_container)
 
+        self._filter_wrap = QWidget(self)
+        filter_layout = QVBoxLayout(self._filter_wrap)
+        filter_layout.setContentsMargins(8, 8, 8, 2)
+        filter_layout.setSpacing(0)
+        self._filter_bar = SidebarFilterBar("Filter passwords...", self._filter_wrap)
+        self._filter_bar.text_changed.connect(self._on_filter_changed)
+        filter_layout.addWidget(self._filter_bar)
+
         root_layout.addWidget(header)
         root_layout.addWidget(self._header_divider)
+        root_layout.addWidget(self._filter_wrap)
         root_layout.addWidget(self._scroll_area, 1)
 
         self._store.changed.connect(self._mark_dirty_or_refresh)
+
+    def _on_filter_changed(self, _text: str) -> None:
+        self._mark_dirty_or_refresh()
 
     def _mark_dirty_or_refresh(self) -> None:
         if self.isVisible():
@@ -7800,6 +9235,8 @@ class PasswordsSidebar(QWidget):
         self._title_label.setStyleSheet(f"color: {theme.foreground.name()}; background: transparent;")
         self._close_button.set_theme(theme)
         self._header_divider.setStyleSheet(f"background-color: {theme.tab_divider.name()};")
+        self._filter_wrap.setStyleSheet("background: transparent;")
+        self._filter_bar.set_theme(theme)
         self._scroll_area.viewport().setStyleSheet("background: transparent;")
         self._list_container.setStyleSheet("background: transparent;")
         handle_color = theme.tab_separator.name()
@@ -7836,9 +9273,17 @@ class PasswordsSidebar(QWidget):
                 widget.deleteLater()
 
         entries = self._store.entries()
+        q = self._filter_bar.text().lower()
+        if q:
+            entries = [
+                e for e in entries
+                if q in e.site.lower() or q in e.username.lower() or q in e.url.lower()
+            ]
         if not entries:
             empty_label = QLabel(
-                "No saved passwords yet.\nSign in on a website to save your login details here.",
+                "No matching passwords."
+                if q
+                else "No saved passwords yet.\nSign in on a website to save your login details here.",
                 self._list_container,
             )
             empty_label.setWordWrap(True)
@@ -9292,6 +10737,7 @@ class EmberWindow(QMainWindow):
         self._incognito = incognito
         self._theme_store = _get_theme_store()
         self._search_engine_store = _get_search_engine_store()
+        self._zoom_store = _get_zoom_store()
         self._dark_mode = False
         self._theme = LIGHT_THEME
         self._applying_theme = False
@@ -9312,6 +10758,14 @@ class EmberWindow(QMainWindow):
         self._auto_auth_attempts: dict[tuple[str, int, str], float] = {}
         self._blocked_by_host: dict[str, dict[tuple[str, str], int]] = {}
         self._tab_last_active: dict[QWebEngineView, float] = {}
+        self._closed_tabs: list[tuple[str, str]] = []
+        self._lazy_urls: dict[QWebEngineView, str] = {}
+        self._loading_tabs: dict[QWebEngineView, int] = {}
+        self._reader_tabs: set[QWebEngineView] = set()
+        self._devtools_window: DevToolsWindow | None = None
+        self._tab_context_menu: QMenu | None = None
+        self._video_fullscreen_active = False
+        self._pre_video_fullscreen_state: dict[str, object] = {}
         self._lifecycle_timer = QTimer(self)
         self._lifecycle_timer.setInterval(30_000)
         self._lifecycle_timer.timeout.connect(self._manage_tab_lifecycles)
@@ -9365,9 +10819,10 @@ class EmberWindow(QMainWindow):
         self.passwords_store = PasswordsStore(parent=self)
         self.shortcuts_store = ShortcutsStore(parent=self)
 
-        content_layout = QHBoxLayout(self.content_area)
-        content_layout.setContentsMargins(10, 10, 10, 10)
-        content_layout.setSpacing(10)
+        self._content_layout = QHBoxLayout(self.content_area)
+        self._content_layout.setContentsMargins(10, 10, 10, 10)
+        self._content_layout.setSpacing(10)
+        content_layout = self._content_layout
 
         self.shortcuts_sidebar = ShortcutsSidebar(
             self.shortcuts_store,
@@ -9479,6 +10934,8 @@ class EmberWindow(QMainWindow):
         self.menu_sidebar.print_requested.connect(self._print_current_page)
         self.menu_sidebar.save_page_requested.connect(self._save_current_page)
         self.menu_sidebar.view_source_requested.connect(self._view_page_source)
+        self.menu_sidebar.find_in_page_requested.connect(self._open_find_bar)
+        self.menu_sidebar.devtools_requested.connect(self._toggle_devtools)
         self.menu_sidebar.reload_requested.connect(self._reload_page)
         self.menu_sidebar.quit_requested.connect(self.close)
 
@@ -9503,6 +10960,13 @@ class EmberWindow(QMainWindow):
         self._suggestion_provider = SearchSuggestionProvider(parent=self)
         self._search_suggestions = SearchSuggestionsPopup(self)
         self._typed_search_query = ""
+        self._find_bar = FindBar(self)
+        self._find_bar.find_requested.connect(self._on_find_requested)
+        self._find_bar.closed.connect(self._on_find_closed)
+        self._link_preview = LinkPreviewPill(self)
+        self._site_info_popover = SiteInfoPopover(self)
+        self._site_info_popover.site_tracker_toggled.connect(self._on_site_tracker_toggled)
+        self._site_info_popover.clear_site_cookies_requested.connect(self._clear_site_cookies)
         self._pill_tooltip = PillTooltip(self)
 
         self.title_bar.minimize_button.clicked.connect(self.showMinimized)
@@ -9511,12 +10975,15 @@ class EmberWindow(QMainWindow):
         self.title_bar.tab_added.connect(self._on_tab_added)
         self.title_bar.tab_closed.connect(self._on_tab_closed)
         self.title_bar.active_tab_changed.connect(self._on_active_tab_changed)
+        self.title_bar.tab_moved.connect(self._on_tab_moved)
+        self.title_bar.tab_mute_toggled.connect(self._toggle_tab_mute)
+        self.title_bar.tab_context_menu_requested.connect(self._on_tab_context_menu)
         self.title_bar.last_tab_closed.connect(self.close)
 
         self.top_bar.sidebar_button.clicked.connect(self._toggle_shortcuts_sidebar)
         self.top_bar.back_button.clicked.connect(self._navigate_back)
         self.top_bar.forward_button.clicked.connect(self._navigate_forward)
-        self.top_bar.refresh_button.clicked.connect(self._reload_page)
+        self.top_bar.refresh_button.clicked.connect(self._reload_or_stop_page)
         self.top_bar.home_button.clicked.connect(self._navigate_home)
         self.top_bar.favourites_button.clicked.connect(self._toggle_favourites_sidebar)
         self.top_bar.downloads_button.clicked.connect(self._toggle_downloads_sidebar)
@@ -9524,6 +10991,8 @@ class EmberWindow(QMainWindow):
         self.top_bar.menu_button.clicked.connect(self._toggle_menu_sidebar)
         self.top_bar.search_bar.line_edit.returnPressed.connect(self._navigate_from_search)
         self.top_bar.search_bar.favourite_toggled.connect(self._toggle_current_favourite)
+        self.top_bar.search_bar.site_info_requested.connect(self._toggle_site_info_popover)
+        self.top_bar.search_bar.reader_mode_toggled.connect(self._toggle_reader_mode)
         self.top_bar.search_bar.query_edited.connect(self._on_search_query_edited)
         self.top_bar.search_bar.focus_lost.connect(self._hide_search_suggestions)
         self._suggestion_provider.suggestions_ready.connect(self._on_remote_suggestions_ready)
@@ -9558,13 +11027,57 @@ class EmberWindow(QMainWindow):
                 view = self.current_webview()
                 if view is not None:
                     view.setUrl(resolve_url(url_arg, self._search_engine_store.current_engine()))
+        elif not self._incognito and len(_OPEN_WINDOWS) == 1 and self._restore_saved_session():
+            pass
         else:
             self.title_bar.add_tab("Incognito" if self._incognito else "New tab")
         self.setFocus()
 
+    def _restore_saved_session(self) -> bool:
+        saved_tabs, active_idx = SessionStore.load()
+        if not saved_tabs:
+            return False
+        pinned_entries = [t for t in saved_tabs if t.get("pinned")]
+        normal_entries = [t for t in saved_tabs if not t.get("pinned")]
+        ordered = pinned_entries + normal_entries
+        active_entry = saved_tabs[active_idx] if 0 <= active_idx < len(saved_tabs) else ordered[0]
+        target_active = ordered.index(active_entry) if active_entry in ordered else 0
+
+        for i, entry in enumerate(ordered):
+            title = str(entry.get("title", "New tab"))
+            url = str(entry.get("url", ""))
+            is_pinned = bool(entry.get("pinned", False))
+            self._skip_next_tab_home = True
+            try:
+                idx = self.title_bar.add_tab(title, activate=(i == target_active))
+            finally:
+                self._skip_next_tab_home = False
+            if is_pinned:
+                idx = self.title_bar.set_tab_pinned(idx, True)
+            widget = self.web_stack.widget(idx)
+            if isinstance(widget, QWebEngineView):
+                if i == target_active:
+                    widget.setUrl(QUrl(url))
+                else:
+                    self._lazy_urls[widget] = url
+                    self.title_bar.set_tab_sleeping(idx, True)
+        self.title_bar.select_tab(target_active)
+        self._sync_toolbar_for_active_view()
+        return True
+
     def _setup_shortcuts(self) -> None:
         bindings = [
             ("Ctrl+T", lambda: self.title_bar.add_tab("Incognito" if self._incognito else "New tab")),
+            ("Ctrl+Shift+T", self._reopen_closed_tab),
+            ("Ctrl+W", self._close_current_tab),
+            ("Ctrl+L", self._focus_search_bar),
+            ("Alt+D", self._focus_search_bar),
+            ("Ctrl+F", self._open_find_bar),
+            ("Ctrl+D", self._toggle_current_favourite),
+            ("Ctrl+Tab", self._next_tab),
+            ("Ctrl+Shift+Tab", self._prev_tab),
+            ("Alt+Left", self._navigate_back),
+            ("Alt+Right", self._navigate_forward),
             ("Ctrl+N", self._open_new_window),
             ("Ctrl+Shift+N", self._open_incognito_window),
             ("Ctrl+H", self._toggle_history_sidebar),
@@ -9579,13 +11092,24 @@ class EmberWindow(QMainWindow):
             ("Ctrl+S", self._save_current_page),
             ("Ctrl+U", self._view_page_source),
             ("Ctrl+R", self._reload_page),
+            ("F5", self._reload_page),
+            ("Ctrl+Shift+R", self._hard_reload_page),
+            ("F12", self._toggle_devtools),
+            ("Ctrl+Shift+I", self._toggle_devtools),
             ("Ctrl+Q", self.close),
         ]
+        for n in range(1, 10):
+            bindings.append((f"Ctrl+{n}", lambda num=n: self._select_tab_by_number(num)))
         self._shortcuts: list[QShortcut] = []
         for seq, handler in bindings:
             shortcut = QShortcut(QKeySequence(seq), self)
             shortcut.activated.connect(handler)
             self._shortcuts.append(shortcut)
+        self._escape_fullscreen_shortcut = QShortcut(QKeySequence("Escape"), self)
+        self._escape_fullscreen_shortcut.setEnabled(False)
+        self._escape_fullscreen_shortcut.activated.connect(
+            lambda: self._exit_video_fullscreen(trigger_page=True)
+        )
 
     def current_webview(self) -> QWebEngineView | None:
         widget = self.web_stack.currentWidget()
@@ -9603,11 +11127,20 @@ class EmberWindow(QMainWindow):
         )
         page.newWindowRequested.connect(self._on_new_window_requested)
         page.windowCloseRequested.connect(lambda v=view: self._on_page_close_requested(v))
+        page.linkHovered.connect(lambda url, v=view: self._on_view_link_hovered(v, url))
+        page.recentlyAudibleChanged.connect(lambda _a, v=view: self._sync_tab_audio(v))
+        page.audioMutedChanged.connect(lambda _m, v=view: self._sync_tab_audio(v))
+        page.lifecycleStateChanged.connect(lambda _s, v=view: self._sync_tab_sleeping(v))
+        page.findTextFinished.connect(lambda res, v=view: self._on_find_text_finished(v, res))
+        page.fullScreenRequested.connect(lambda req, v=view: self._on_fullscreen_requested(v, req))
+        page.permissionRequested.connect(lambda perm, v=view: self._on_permission_requested(v, perm))
         view.setPage(page)
         view.page().setBackgroundColor(self._theme.background)
         view.urlChanged.connect(lambda url, v=view: self._on_view_url_changed(v, url))
         view.titleChanged.connect(lambda title, v=view: self._on_view_title_changed(v, title))
         view.iconChanged.connect(lambda icon, v=view: self._on_view_icon_changed(v, icon))
+        view.loadStarted.connect(lambda v=view: self._on_view_load_started(v))
+        view.loadProgress.connect(lambda p, v=view: self._on_view_load_progress(v, p))
         view.loadFinished.connect(lambda ok, v=view: self._on_view_load_finished(v, ok))
         self._tab_last_active[view] = time.monotonic()
         self.web_stack.addWidget(view)
@@ -9733,7 +11266,22 @@ class EmberWindow(QMainWindow):
         widget = self.web_stack.widget(index)
         if widget is not None:
             if isinstance(widget, QWebEngineView):
+                lazy_url = self._lazy_urls.pop(widget, None)
+                url_str = lazy_url or widget.url().toString().strip()
+                title_str = widget.title().strip() or url_str
+                parsed = urlparse(url_str)
+                if parsed.scheme in ("http", "https") and parsed.netloc:
+                    self._closed_tabs.append((url_str, title_str))
+                    if len(self._closed_tabs) > 15:
+                        self._closed_tabs.pop(0)
                 self._tab_last_active.pop(widget, None)
+                self._loading_tabs.pop(widget, None)
+                self._reader_tabs.discard(widget)
+                if (
+                    self._devtools_window is not None
+                    and self._devtools_window._inspected_page is widget.page()
+                ):
+                    self._devtools_window.close()
             widget_id = id(widget)
             stale_keys = [k for k in self._auto_auth_attempts if k[1] == widget_id]
             for k in stale_keys:
@@ -9741,8 +11289,20 @@ class EmberWindow(QMainWindow):
             self.web_stack.removeWidget(widget)
             widget.deleteLater()
 
+    def _on_tab_moved(self, from_index: int, to_index: int) -> None:
+        widget = self.web_stack.widget(from_index)
+        if widget is None:
+            return
+        was_current = widget is self.web_stack.currentWidget()
+        self.web_stack.removeWidget(widget)
+        self.web_stack.insertWidget(to_index, widget)
+        if was_current:
+            self.web_stack.setCurrentWidget(widget)
+
     def _on_active_tab_changed(self, index: int) -> None:
         self._hide_search_suggestions()
+        self._site_info_popover.hide()
+        self._link_preview.hide_preview()
         now = time.monotonic()
         prev = self.current_webview()
         if prev is not None:
@@ -9752,9 +11312,15 @@ class EmberWindow(QMainWindow):
         current = self.current_webview()
         if current is not None:
             self._tab_last_active[current] = now
+            lazy_url = self._lazy_urls.pop(current, None)
+            if lazy_url:
+                self.title_bar.set_tab_sleeping(index, False)
+                current.setUrl(QUrl(lazy_url))
             page = current.page()
             if page is not None and page.lifecycleState() != QWebEnginePage.LifecycleState.Active:
                 page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
+            if self._find_bar.isVisible() and self._find_bar.line_edit.text():
+                self._on_find_requested(self._find_bar.line_edit.text(), False)
         self._sync_toolbar_for_active_view()
 
     def _manage_tab_lifecycles(self) -> None:
@@ -9763,6 +11329,8 @@ class EmberWindow(QMainWindow):
         for i in range(self.web_stack.count()):
             view = self.web_stack.widget(i)
             if not isinstance(view, QWebEngineView):
+                continue
+            if view in self._lazy_urls:
                 continue
             if view is current:
                 self._tab_last_active[view] = now
@@ -9775,7 +11343,8 @@ class EmberWindow(QMainWindow):
                 continue
             idle = now - self._tab_last_active.get(view, now)
             state = page.lifecycleState()
-            if idle >= self.TAB_DISCARD_AFTER_SECONDS:
+            is_pinned = self.title_bar.is_tab_pinned(i)
+            if idle >= self.TAB_DISCARD_AFTER_SECONDS and not is_pinned:
                 if state == QWebEnginePage.LifecycleState.Active:
                     page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
                 elif state == QWebEnginePage.LifecycleState.Frozen:
@@ -9783,6 +11352,397 @@ class EmberWindow(QMainWindow):
             elif idle >= self.TAB_FREEZE_AFTER_SECONDS:
                 if state == QWebEnginePage.LifecycleState.Active:
                     page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
+
+    def _sync_tab_audio(self, view: QWebEngineView) -> None:
+        idx = self.web_stack.indexOf(view)
+        if idx < 0:
+            return
+        page = view.page()
+        if page is None:
+            return
+        self.title_bar.set_tab_audio(idx, page.recentlyAudible(), page.isAudioMuted())
+
+    def _sync_tab_sleeping(self, view: QWebEngineView) -> None:
+        idx = self.web_stack.indexOf(view)
+        if idx < 0:
+            return
+        page = view.page()
+        if page is None:
+            return
+        is_sleeping = (
+            view in self._lazy_urls
+            or page.lifecycleState() != QWebEnginePage.LifecycleState.Active
+        )
+        self.title_bar.set_tab_sleeping(idx, is_sleeping)
+
+    def _toggle_tab_mute(self, index: int) -> None:
+        widget = self.web_stack.widget(index)
+        if isinstance(widget, QWebEngineView):
+            page = widget.page()
+            if page is not None:
+                page.setAudioMuted(not page.isAudioMuted())
+                self._sync_tab_audio(widget)
+
+    def _duplicate_tab(self, index: int) -> None:
+        widget = self.web_stack.widget(index)
+        if not isinstance(widget, QWebEngineView):
+            return
+        url_str = self._lazy_urls.get(widget) or widget.url().toString().strip()
+        self._skip_next_tab_home = True
+        try:
+            self.title_bar.add_tab(widget.title() or "New tab")
+        finally:
+            self._skip_next_tab_home = False
+        new_view = self.current_webview()
+        if new_view is not None and url_str:
+            new_view.setUrl(QUrl(url_str))
+
+    def _unload_tab(self, index: int) -> None:
+        widget = self.web_stack.widget(index)
+        if not isinstance(widget, QWebEngineView) or widget is self.current_webview():
+            return
+        page = widget.page()
+        if page is None:
+            return
+        if page.lifecycleState() == QWebEnginePage.LifecycleState.Active:
+            page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
+        if page.lifecycleState() == QWebEnginePage.LifecycleState.Frozen:
+            page.setLifecycleState(QWebEnginePage.LifecycleState.Discarded)
+        self._sync_tab_sleeping(widget)
+
+    def _close_other_tabs(self, keep_index: int) -> None:
+        for i in range(self.title_bar.tab_count() - 1, -1, -1):
+            if i != keep_index and not self.title_bar.is_tab_pinned(i):
+                self.title_bar.close_tab(i)
+
+    def _close_tabs_to_right(self, from_index: int) -> None:
+        for i in range(self.title_bar.tab_count() - 1, from_index, -1):
+            if not self.title_bar.is_tab_pinned(i):
+                self.title_bar.close_tab(i)
+
+    def _reopen_closed_tab(self) -> None:
+        if not self._closed_tabs:
+            return
+        url_str, title = self._closed_tabs.pop()
+        self._skip_next_tab_home = True
+        try:
+            self.title_bar.add_tab(title or "New tab")
+        finally:
+            self._skip_next_tab_home = False
+        view = self.current_webview()
+        if view is not None:
+            view.setUrl(QUrl(url_str))
+
+    def _on_tab_context_menu(self, index: int, global_pos: QPoint) -> None:
+        widget = self.web_stack.widget(index)
+        if not isinstance(widget, QWebEngineView):
+            return
+        menu = QMenu(self)
+        _style_context_menu(menu, self._theme)
+        is_pinned = self.title_bar.is_tab_pinned(index)
+        page = widget.page()
+        is_muted = bool(page is not None and page.isAudioMuted())
+
+        pin_act = menu.addAction("Unpin tab" if is_pinned else "Pin tab")
+        pin_act.triggered.connect(lambda _c=False: self.title_bar.set_tab_pinned(index, not is_pinned))
+
+        dup_act = menu.addAction("Duplicate tab")
+        dup_act.triggered.connect(lambda _c=False: self._duplicate_tab(index))
+
+        mute_act = menu.addAction("Unmute tab" if is_muted else "Mute tab")
+        mute_act.triggered.connect(lambda _c=False: self._toggle_tab_mute(index))
+
+        unload_act = menu.addAction("Unload tab (free RAM)")
+        unload_act.setEnabled(widget is not self.current_webview() and widget not in self._lazy_urls)
+        unload_act.triggered.connect(lambda _c=False: self._unload_tab(index))
+
+        menu.addSeparator()
+
+        reopen_act = menu.addAction("Reopen closed tab\tCtrl+Shift+T")
+        reopen_act.setEnabled(bool(self._closed_tabs))
+        reopen_act.triggered.connect(lambda _c=False: self._reopen_closed_tab())
+
+        close_others_act = menu.addAction("Close other tabs")
+        close_others_act.setEnabled(self.title_bar.tab_count() > 1)
+        close_others_act.triggered.connect(lambda _c=False: self._close_other_tabs(index))
+
+        close_right_act = menu.addAction("Close tabs to the right")
+        close_right_act.setEnabled(index < self.title_bar.tab_count() - 1)
+        close_right_act.triggered.connect(lambda _c=False: self._close_tabs_to_right(index))
+
+        close_act = menu.addAction("Close tab")
+        close_act.triggered.connect(lambda _c=False: self.title_bar.close_tab(index))
+
+        self._tab_context_menu = menu
+
+        def _cleanup(m: QMenu = menu) -> None:
+            if self._tab_context_menu is m:
+                self._tab_context_menu = None
+            m.deleteLater()
+
+        menu.aboutToHide.connect(_cleanup)
+        menu.popup(global_pos)
+
+    def _close_current_tab(self) -> None:
+        idx = self.title_bar.active_index()
+        if idx >= 0:
+            self.title_bar.close_tab(idx)
+
+    def _next_tab(self) -> None:
+        count = self.title_bar.tab_count()
+        if count > 1:
+            self.title_bar.select_tab((self.title_bar.active_index() + 1) % count)
+
+    def _prev_tab(self) -> None:
+        count = self.title_bar.tab_count()
+        if count > 1:
+            self.title_bar.select_tab((self.title_bar.active_index() - 1) % count)
+
+    def _select_tab_by_number(self, num: int) -> None:
+        count = self.title_bar.tab_count()
+        if count <= 0:
+            return
+        idx = count - 1 if num == 9 else min(num - 1, count - 1)
+        self.title_bar.select_tab(idx)
+
+    def _focus_search_bar(self) -> None:
+        line_edit = self.top_bar.search_bar.line_edit
+        line_edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        line_edit.selectAll()
+
+    def _on_view_link_hovered(self, view: QWebEngineView, url: str) -> None:
+        if view is self.current_webview() and not self._video_fullscreen_active:
+            self._link_preview.show_url(url, self.web_container)
+
+    def _on_view_load_started(self, view: QWebEngineView) -> None:
+        self._loading_tabs[view] = 10
+        self._reader_tabs.discard(view)
+        if view is self.current_webview():
+            self.web_container.set_load_progress(10)
+            self.top_bar.refresh_button.set_kind("stop")
+            self.top_bar.search_bar.set_reader_mode(False)
+
+    def _on_view_load_progress(self, view: QWebEngineView, progress: int) -> None:
+        self._loading_tabs[view] = progress
+        if view is self.current_webview():
+            self.web_container.set_load_progress(progress)
+
+    def _on_find_text_finished(self, view: QWebEngineView, result: QWebEngineFindTextResult) -> None:
+        if view is self.current_webview() and self._find_bar.isVisible():
+            self._find_bar.set_match_result(result.activeMatch(), result.numberOfMatches())
+
+    def _open_find_bar(self) -> None:
+        self._hide_search_suggestions()
+        self._site_info_popover.hide()
+        self._set_active_sidebar(None)
+        self._find_bar.open_bar(self.web_container)
+
+    def _on_find_requested(self, text: str, backward: bool) -> None:
+        view = self.current_webview()
+        if view is None:
+            return
+        page = view.page()
+        if page is None:
+            return
+        if backward:
+            page.findText(text, QWebEnginePage.FindFlag.FindBackward)
+        else:
+            page.findText(text)
+
+    def _on_find_closed(self) -> None:
+        view = self.current_webview()
+        if view is not None:
+            page = view.page()
+            if page is not None:
+                page.findText("")
+            view.setFocus()
+
+    def _on_fullscreen_requested(self, view: QWebEngineView, request: QWebEngineFullScreenRequest) -> None:
+        if view is not self.current_webview():
+            request.reject()
+            return
+        request.accept()
+        if request.toggleOn():
+            if not self._video_fullscreen_active:
+                active_sidebar = None
+                for name, bar in (
+                    ("favourites", self.favourites_sidebar),
+                    ("downloads", self.downloads_sidebar),
+                    ("history", self.history_sidebar),
+                    ("passwords", self.passwords_sidebar),
+                    ("privacy", self.privacy_sidebar),
+                    ("themes", self.themes_sidebar),
+                    ("search_engine", self.search_engine_sidebar),
+                    ("menu", self.menu_sidebar),
+                ):
+                    if bar.isVisible():
+                        active_sidebar = name
+                        break
+                self._pre_video_fullscreen_state = {
+                    "was_maximized": self.isMaximized(),
+                    "was_fullscreen": self.isFullScreen(),
+                    "shortcuts_visible": self.shortcuts_sidebar.isVisible(),
+                    "active_sidebar": active_sidebar,
+                }
+                self._video_fullscreen_active = True
+                self._escape_fullscreen_shortcut.setEnabled(True)
+                self._hide_search_suggestions()
+                self._site_info_popover.hide()
+                self._link_preview.hide_preview()
+                self._find_bar.close_bar()
+                self._pill_tooltip.hide_for()
+                self.title_bar.setVisible(False)
+                self.top_bar.setVisible(False)
+                self.shortcuts_sidebar.setVisible(False)
+                self._set_active_sidebar(None)
+                self._content_layout.setContentsMargins(0, 0, 0, 0)
+                self._content_layout.setSpacing(0)
+                self.showFullScreen()
+        elif self._video_fullscreen_active:
+            self._exit_video_fullscreen(trigger_page=False)
+
+    def _exit_video_fullscreen(self, trigger_page: bool = False) -> None:
+        if not self._video_fullscreen_active:
+            return
+        self._video_fullscreen_active = False
+        self._escape_fullscreen_shortcut.setEnabled(False)
+        if trigger_page:
+            view = self.current_webview()
+            if view is not None and view.page() is not None:
+                view.page().triggerAction(QWebEnginePage.WebAction.ExitFullScreen)
+        state = self._pre_video_fullscreen_state
+        self._pre_video_fullscreen_state = {}
+        self.title_bar.setVisible(True)
+        self.top_bar.setVisible(True)
+        self._content_layout.setContentsMargins(10, 10, 10, 10)
+        self._content_layout.setSpacing(10)
+        if state.get("shortcuts_visible"):
+            self.shortcuts_sidebar.setVisible(True)
+            self.top_bar.sidebar_button.set_active(True)
+        active_sidebar = state.get("active_sidebar")
+        if isinstance(active_sidebar, str):
+            self._set_active_sidebar(active_sidebar)
+        if state.get("was_fullscreen"):
+            self.showFullScreen()
+        elif state.get("was_maximized"):
+            self.showMaximized()
+        else:
+            self.showNormal()
+
+    def _on_permission_requested(self, _view: QWebEngineView, permission: QWebEnginePermission) -> None:
+        labels = {
+            QWebEnginePermission.PermissionType.MediaAudioCapture: "microphone",
+            QWebEnginePermission.PermissionType.MediaVideoCapture: "camera",
+            QWebEnginePermission.PermissionType.MediaAudioVideoCapture: "camera and microphone",
+            QWebEnginePermission.PermissionType.DesktopVideoCapture: "screen sharing",
+            QWebEnginePermission.PermissionType.DesktopAudioVideoCapture: "screen and audio sharing",
+            QWebEnginePermission.PermissionType.MouseLock: "mouse pointer lock",
+            QWebEnginePermission.PermissionType.Notifications: "notifications",
+            QWebEnginePermission.PermissionType.Geolocation: "location",
+            QWebEnginePermission.PermissionType.ClipboardReadWrite: "clipboard",
+            QWebEnginePermission.PermissionType.LocalFontsAccess: "local fonts",
+        }
+        host = permission.origin().host() or permission.origin().toString() or "This site"
+        label = labels.get(permission.permissionType(), "requested feature")
+        dialog = SitePermissionDialog(host, label, self._theme, parent=self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            permission.grant()
+        else:
+            permission.deny()
+
+    def _toggle_site_info_popover(self) -> None:
+        if self._site_info_popover.isVisible():
+            self._site_info_popover.hide()
+            return
+        view = self.current_webview()
+        if view is None:
+            return
+        url = view.url()
+        host = url.host().lower()
+        global_on = self._tracker_blocker.is_enabled()
+        site_protected = not self._tracker_blocker.is_site_allowed(host) if host else True
+        self._hide_search_suggestions()
+        self._site_info_popover.open_for(
+            self.top_bar.search_bar.site_info_button,
+            url,
+            global_on,
+            site_protected,
+        )
+
+    def _clear_site_cookies(self, host: str) -> None:
+        clean_host = host.strip().lower().removeprefix("www.")
+        base = _base_domain(clean_host)
+        if self._profile is not None:
+            cookie_store = self._profile.cookieStore()
+            if cookie_store is not None:
+                def _on_cookie(cookie: QNetworkCookie) -> None:
+                    dom = cookie.domain().lstrip(".").lower()
+                    if dom == clean_host or (base and (dom == base or dom.endswith(f".{base}"))):
+                        cookie_store.deleteCookie(cookie)
+
+                cookie_store.cookieAdded.connect(_on_cookie)
+                cookie_store.loadAllCookies()
+
+                def _detach() -> None:
+                    try:
+                        cookie_store.cookieAdded.disconnect(_on_cookie)
+                    except (TypeError, RuntimeError):
+                        pass
+
+                QTimer.singleShot(350, _detach)
+
+        view = self.current_webview()
+        if view is not None and view.page() is not None:
+            view.page().runJavaScript(
+                "try { localStorage.clear(); sessionStorage.clear(); } catch(e) {}",
+                QWebEngineScript.ScriptWorldId.ApplicationWorld,
+            )
+
+    def _toggle_reader_mode(self) -> None:
+        view = self.current_webview()
+        if view is None or view.page() is None:
+            return
+        url = view.url()
+        if url.scheme().lower() not in ("http", "https"):
+            return
+        if view in self._reader_tabs:
+            self._reader_tabs.discard(view)
+            self.top_bar.search_bar.set_reader_mode(False)
+            view.reload()
+        else:
+            self._reader_tabs.add(view)
+            self.top_bar.search_bar.set_reader_mode(True)
+            view.page().runJavaScript(
+                _build_reader_mode_js(self._theme),
+                QWebEngineScript.ScriptWorldId.ApplicationWorld,
+            )
+
+    def _toggle_devtools(self) -> None:
+        if self._devtools_window is not None:
+            self._devtools_window.close()
+            self._devtools_window = None
+            return
+        view = self.current_webview()
+        if view is None or view.page() is None:
+            return
+        win = DevToolsWindow(view.page(), parent=None)
+        win.closed.connect(self._on_devtools_closed)
+        self._devtools_window = win
+        self._set_active_sidebar(None)
+        win.show()
+
+    def _on_devtools_closed(self) -> None:
+        self._devtools_window = None
+
+    def _apply_saved_zoom_for_view(self, view: QWebEngineView) -> None:
+        host = view.url().host().lower()
+        if not host:
+            return
+        saved = self._zoom_store.factor_for(host)
+        if abs(view.zoomFactor() - saved) > 0.005:
+            view.setZoomFactor(saved)
+        if view is self.current_webview():
+            self.menu_sidebar.set_zoom_percent(round(saved * 100))
 
     def _on_view_url_changed(self, view: QWebEngineView, url: QUrl) -> None:
         url_str = url.toString().strip()
@@ -9799,10 +11759,12 @@ class EmberWindow(QMainWindow):
             line_edit = self.top_bar.search_bar.line_edit
             if not line_edit.hasFocus():
                 line_edit.setText(url_str)
+            self.top_bar.search_bar.set_site_security(url.scheme())
             self._sync_nav_buttons(view)
             self._sync_favourite_star()
             if self.privacy_sidebar.isVisible():
                 self._sync_privacy_ui()
+        self._apply_saved_zoom_for_view(view)
 
     def _on_view_title_changed(self, view: QWebEngineView, title: str) -> None:
         index = self.web_stack.indexOf(view)
@@ -9826,9 +11788,14 @@ class EmberWindow(QMainWindow):
                 self.favourites_store.update_icon(url, icon)
 
     def _on_view_load_finished(self, view: QWebEngineView, ok: bool) -> None:
+        self._loading_tabs.pop(view, None)
         if view is self.current_webview():
+            self.web_container.set_load_progress(0)
+            self.top_bar.refresh_button.set_kind("refresh")
             self._sync_nav_buttons(view)
+            self.top_bar.search_bar.set_site_security(view.url().scheme())
         if ok:
+            self._apply_saved_zoom_for_view(view)
             self._try_auto_authenticate(view, view.url())
 
     def _sync_toolbar_for_active_view(self) -> None:
@@ -9838,11 +11805,22 @@ class EmberWindow(QMainWindow):
             line_edit.clear()
             self.top_bar.back_button.setEnabled(False)
             self.top_bar.forward_button.setEnabled(False)
+            self.top_bar.refresh_button.set_kind("refresh")
+            self.web_container.set_load_progress(0)
             self.top_bar.search_bar.set_favourited(False)
+            self.top_bar.search_bar.set_site_security("")
+            self.top_bar.search_bar.set_reader_mode(False)
             return
 
+        url = view.url()
+        url_str = self._lazy_urls.get(view) or url.toString()
         if not line_edit.hasFocus():
-            line_edit.setText(view.url().toString())
+            line_edit.setText(url_str)
+        self.top_bar.search_bar.set_site_security(QUrl(url_str).scheme())
+        self.top_bar.search_bar.set_reader_mode(view in self._reader_tabs)
+        progress = self._loading_tabs.get(view, 0)
+        self.web_container.set_load_progress(progress)
+        self.top_bar.refresh_button.set_kind("stop" if 0 < progress < 100 else "refresh")
         self._sync_nav_buttons(view)
         self._sync_favourite_star()
         self.menu_sidebar.set_zoom_percent(round(view.zoomFactor() * 100))
@@ -9870,6 +11848,8 @@ class EmberWindow(QMainWindow):
         self.top_bar.sidebar_button.set_active(visible)
         if self._search_suggestions.isVisible():
             QTimer.singleShot(0, self._search_suggestions.reposition)
+        if self._find_bar.isVisible():
+            QTimer.singleShot(0, self._find_bar.reposition)
 
     def _add_current_page_to_shortcuts(self) -> None:
         view = self.current_webview()
@@ -9904,6 +11884,8 @@ class EmberWindow(QMainWindow):
         self.top_bar.menu_button.set_active(
             show_menu or show_pw or show_priv or show_themes or show_engine
         )
+        if self._find_bar.isVisible():
+            QTimer.singleShot(0, self._find_bar.reposition)
 
     def _sync_search_engine_ui(self) -> None:
         engine = self._search_engine_store.current_engine()
@@ -10014,6 +11996,9 @@ class EmberWindow(QMainWindow):
             return
         clamped = max(0.25, min(3.0, round(factor, 2)))
         view.setZoomFactor(clamped)
+        host = view.url().host().lower()
+        if host and not self._incognito:
+            self._zoom_store.set_factor(host, clamped)
         self.menu_sidebar.set_zoom_percent(round(clamped * 100))
 
     def _zoom_in(self) -> None:
@@ -10122,6 +12107,20 @@ class EmberWindow(QMainWindow):
         view = self.current_webview()
         if view is not None:
             view.reload()
+
+    def _reload_or_stop_page(self) -> None:
+        view = self.current_webview()
+        if view is None:
+            return
+        if self.top_bar.refresh_button.kind() == "stop":
+            view.stop()
+        else:
+            view.reload()
+
+    def _hard_reload_page(self) -> None:
+        view = self.current_webview()
+        if view is not None and view.page() is not None:
+            view.page().triggerAction(QWebEnginePage.WebAction.ReloadAndBypassCache)
 
     def _navigate_home(self) -> None:
         view = self.current_webview()
@@ -10383,6 +12382,9 @@ class EmberWindow(QMainWindow):
         self.title_bar.set_theme(self._theme)
         self.top_bar.set_theme(self._theme)
         self._search_suggestions.set_theme(self._theme)
+        self._find_bar.set_theme(self._theme)
+        self._link_preview.set_theme(self._theme)
+        self._site_info_popover.set_theme(self._theme)
         self._pill_tooltip.set_theme(self._theme)
         menu_qss = _menu_stylesheet(self._theme)
         if menu_qss != self._last_menu_qss:
@@ -10453,6 +12455,13 @@ class EmberWindow(QMainWindow):
             return False
 
         if event_type == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+            if (
+                self._site_info_popover.isVisible()
+                and watched is not self._site_info_popover
+                and not self._site_info_popover.isAncestorOf(watched)
+                and watched is not self.top_bar.search_bar.site_info_button
+            ):
+                self._site_info_popover.hide()
             search_bar = self.top_bar.search_bar
             in_search_ui = (
                 watched is search_bar
@@ -10499,6 +12508,10 @@ class EmberWindow(QMainWindow):
     def resizeEvent(self, event) -> None:
         self._pill_tooltip.hide_for()
         self._hide_search_suggestions()
+        self._site_info_popover.hide()
+        self._link_preview.hide_preview()
+        if self._find_bar.isVisible():
+            self._find_bar.reposition()
         super().resizeEvent(event)
 
     def changeEvent(self, event: QEvent) -> None:
@@ -10506,11 +12519,17 @@ class EmberWindow(QMainWindow):
         if event_type == QEvent.Type.WindowStateChange:
             self._pill_tooltip.hide_for()
             self._hide_search_suggestions()
+            self._site_info_popover.hide()
+            self._link_preview.hide_preview()
             self.title_bar.set_maximized(self.isMaximized())
             self._update_appearance()
+            if self._find_bar.isVisible():
+                QTimer.singleShot(0, self._find_bar.reposition)
         elif event_type == QEvent.Type.WindowDeactivate:
             self._pill_tooltip.hide_for()
             self._hide_search_suggestions()
+            self._site_info_popover.hide()
+            self._link_preview.hide_preview()
         elif event_type == QEvent.Type.ApplicationPaletteChange:
             self.apply_system_theme()
         elif event_type == QEvent.Type.WindowActivate:
@@ -10522,8 +12541,32 @@ class EmberWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._pill_tooltip.hide_for()
         self._hide_search_suggestions()
+        self._site_info_popover.hide()
+        self._link_preview.hide_preview()
+        self._find_bar.close_bar()
+        if self._devtools_window is not None:
+            self._devtools_window.close()
+            self._devtools_window = None
+        if not self._incognito:
+            session_tabs: list[dict[str, object]] = []
+            for i in range(self.web_stack.count()):
+                widget = self.web_stack.widget(i)
+                if isinstance(widget, QWebEngineView):
+                    url_str = self._lazy_urls.get(widget) or widget.url().toString().strip()
+                    title_str = self.title_bar.tab_title(i) or widget.title().strip() or url_str
+                    session_tabs.append(
+                        {
+                            "url": url_str,
+                            "title": title_str,
+                            "pinned": self.title_bar.is_tab_pinned(i),
+                        }
+                    )
+            SessionStore.save(session_tabs, self.title_bar.active_index())
         self._lifecycle_timer.stop()
         self._tab_last_active.clear()
+        self._lazy_urls.clear()
+        self._loading_tabs.clear()
+        self._reader_tabs.clear()
         self.history_store.flush()
         self._tracker_blocker.flush()
         while self.web_stack.count():
